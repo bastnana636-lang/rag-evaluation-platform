@@ -1,0 +1,152 @@
+{
+  "01_langgraph_graph_api": {
+    "id": "01_langgraph_graph_api",
+    "filename": "01_LangGraph_Graph_API.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\01_LangGraph_Graph_API.pdf",
+    "extension": ".pdf",
+    "char_count": 51046,
+    "chunk_count": 124,
+    "imported_at": "2026-06-13T11:02:33.882070",
+    "tags": []
+  },
+  "02_langgraph_persistence": {
+    "id": "02_langgraph_persistence",
+    "filename": "02_LangGraph_Persistence.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\02_LangGraph_Persistence.pdf",
+    "extension": ".pdf",
+    "char_count": 3870,
+    "chunk_count": 10,
+    "imported_at": "2026-06-13T11:02:33.888070",
+    "tags": []
+  },
+  "04_langgraph_human_in_loop": {
+    "id": "04_langgraph_human_in_loop",
+    "filename": "04_LangGraph_Human_in_Loop.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\04_LangGraph_Human_in_Loop.pdf",
+    "extension": ".pdf",
+    "char_count": 40849,
+    "chunk_count": 99,
+    "imported_at": "2026-06-13T11:02:33.921111",
+    "tags": []
+  },
+  "05_autogen_multi_agent_conversation": {
+    "id": "05_autogen_multi_agent_conversation",
+    "filename": "05_AutoGen_Multi_Agent_Conversation.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\05_AutoGen_Multi_Agent_Conversation.pdf",
+    "extension": ".pdf",
+    "char_count": 9098,
+    "chunk_count": 22,
+    "imported_at": "2026-06-13T11:02:33.941110",
+    "tags": []
+  },
+  "06_autogen_conversation_patterns": {
+    "id": "06_autogen_conversation_patterns",
+    "filename": "06_AutoGen_Conversation_Patterns.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\06_AutoGen_Conversation_Patterns.pdf",
+    "extension": ".pdf",
+    "char_count": 47441,
+    "chunk_count": 115,
+    "imported_at": "2026-06-13T11:02:34.016505",
+    "tags": []
+  },
+  "07_autogen_human_in_loop": {
+    "id": "07_autogen_human_in_loop",
+    "filename": "07_AutoGen_Human_in_Loop.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\07_AutoGen_Human_in_Loop.pdf",
+    "extension": ".pdf",
+    "char_count": 14000,
+    "chunk_count": 34,
+    "imported_at": "2026-06-13T11:02:34.043676",
+    "tags": []
+  },
+  "08_crewai_hierarchical_process": {
+    "id": "08_crewai_hierarchical_process",
+    "filename": "08_CrewAI_Hierarchical_Process.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\08_CrewAI_Hierarchical_Process.pdf",
+    "extension": ".pdf",
+    "char_count": 5739,
+    "chunk_count": 14,
+    "imported_at": "2026-06-13T11:02:34.197195",
+    "tags": []
+  },
+  "09_crewai_customize_agents": {
+    "id": "09_crewai_customize_agents",
+    "filename": "09_CrewAI_Customize_Agents.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\09_CrewAI_Customize_Agents.pdf",
+    "extension": ".pdf",
+    "char_count": 6339,
+    "chunk_count": 16,
+    "imported_at": "2026-06-13T11:02:34.369211",
+    "tags": []
+  },
+  "10_crewai_sequential_processes": {
+    "id": "10_crewai_sequential_processes",
+    "filename": "10_CrewAI_Sequential_Processes.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\10_CrewAI_Sequential_Processes.pdf",
+    "extension": ".pdf",
+    "char_count": 5076,
+    "chunk_count": 13,
+    "imported_at": "2026-06-13T11:02:34.523259",
+    "tags": []
+  },
+  "12_claude_code_cli_reference": {
+    "id": "12_claude_code_cli_reference",
+    "filename": "12_Claude_Code_CLI_Reference.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\12_Claude_Code_CLI_Reference.pdf",
+    "extension": ".pdf",
+    "char_count": 16163,
+    "chunk_count": 39,
+    "imported_at": "2026-06-13T11:02:34.667400",
+    "tags": []
+  },
+  "13_claude_code_quickstart": {
+    "id": "13_claude_code_quickstart",
+    "filename": "13_Claude_Code_Quickstart.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\13_Claude_Code_Quickstart.pdf",
+    "extension": ".pdf",
+    "char_count": 6798,
+    "chunk_count": 17,
+    "imported_at": "2026-06-13T11:02:34.929607",
+    "tags": []
+  },
+  "15_mcp_architecture": {
+    "id": "15_mcp_architecture",
+    "filename": "15_MCP_Architecture.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\15_MCP_Architecture.pdf",
+    "extension": ".pdf",
+    "char_count": 22026,
+    "chunk_count": 54,
+    "imported_at": "2026-06-13T11:02:35.185973",
+    "tags": []
+  },
+  "18_anthropic_tool_use": {
+    "id": "18_anthropic_tool_use",
+    "filename": "18_Anthropic_Tool_Use.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\18_Anthropic_Tool_Use.pdf",
+    "extension": ".pdf",
+    "char_count": 7260,
+    "chunk_count": 18,
+    "imported_at": "2026-06-13T11:02:35.369222",
+    "tags": []
+  },
+  "19_anthropic_prompt_caching": {
+    "id": "19_anthropic_prompt_caching",
+    "filename": "19_Anthropic_Prompt_Caching.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\19_Anthropic_Prompt_Caching.pdf",
+    "extension": ".pdf",
+    "char_count": 41759,
+    "chunk_count": 102,
+    "imported_at": "2026-06-13T11:02:36.036261",
+    "tags": []
+  },
+  "20_openai_assistants_deep_dive": {
+    "id": "20_openai_assistants_deep_dive",
+    "filename": "20_OpenAI_Assistants_Deep_Dive.pdf",
+    "source_path": "C:\\Vibe Coding\\RAG评测\\knowledge_base\\agent_docs\\20_OpenAI_Assistants_Deep_Dive.pdf",
+    "extension": ".pdf",
+    "char_count": 1564,
+    "chunk_count": 4,
+    "imported_at": "2026-06-13T11:02:36.044340",
+    "tags": []
+  }
+}

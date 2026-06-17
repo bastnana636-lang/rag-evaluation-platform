@@ -1,0 +1,30 @@
+# Auto-detect text files, normalize to LF
+* text=auto
+
+# Python
+*.py text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.json text eol=lf
+
+# Web
+*.html text eol=lf
+*.css text eol=lf
+*.js text eol=lf
+
+# Documentation
+*.md text eol=lf
+*.txt text eol=lf
+
+# Shell scripts always LF
+*.sh text eol=lf
+*.bat text eol=crlf
+
+# Binary files
+*.pdf binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.safetensors binary
+*.bin binary
+*.faiss binary

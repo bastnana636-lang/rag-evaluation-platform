@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RAG Evaluation Platform</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/css/dashboard.css">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+</head>
+<body>
+
+<div class="app-shell">
+
+  <!-- ─── Sidebar ─── -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-header">
+      <h1 class="brand">RAG<span class="brand-slash">/</span>Eval</h1>
+      <button class="sidebar-toggle" id="sidebar-toggle" aria-label="Toggle sidebar">
+        <svg width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M3 4.5h12M3 9h12M3 13.5h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <nav class="sidebar-nav">
+      <button class="nav-item active" data-view="dashboard">
+        <svg width="18" height="18" viewBox="0 0 18 18" fill="none"><rect x="2" y="2" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="1.3"/><rect x="10" y="2" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="1.3"/><rect x="2" y="10" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="1.3"/><rect x="10" y="10" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="1.3"/></svg>
+        <span>仪表盘</span>
+      </button>
+      <button class="nav-item" data-view="evaluation">
+        <svg width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M3 14V7l3-3 3 5 3-4 3 4v5a1 1 0 01-1 1H4a1 1 0 01-1-1z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><circle cx="6" cy="5" r="1.5" stroke="currentColor" stroke-width="1.2"/><circle cx="9" cy="9" r="1.5" stroke="currentColor" stroke-width="1.2"/><circle cx="12" cy="5.5" r="1.5" stroke="currentColor" stroke-width="1.2"/></svg>
+        <span>评测中心</span>
+      </button>
+      <button class="nav-item" data-view="resources">
+        <svg width="18" height="18" viewBox="0 0 18 18" fill="none"><rect x="2" y="3" width="14" height="12" rx="1.5" stroke="currentColor" stroke-width="1.3"/><path d="M2 7h14" stroke="currentColor" stroke-width="1.3"/><circle cx="5" cy="5" r="0.7" fill="currentColor"/><circle cx="7.5" cy="5" r="0.7" fill="currentColor"/></svg>
+        <span>资源管理</span>
+      </button>
+    </nav>
+    <div class="sidebar-footer">
+      <div class="status-indicator" id="status-indicator">
+        <span class="status-dot" id="status-dot"></span>
+        <span class="status-label" id="status-label">连接中…</span>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ─── Main ─── -->
+  <div class="main-area">
+
+    <!-- ═══ Dashboard View ═══ -->
+    <div class="view active" id="view-dashboard">
+      <div class="view-content">
+        <!-- Overview -->
+        <section class="panel overview-panel" aria-label="系统概览">
+          <div class="overview-grid" id="overview-grid">
+            <div class="metric-card skeleton" data-metric="index">
+              <div class="metric-label">向量索引</div>
+              <div class="metric-value">&mdash;</div>
+              <div class="metric-detail"></div>
+            </div>
+            <div class="metric-card skeleton" data-metric="docs">
+              <div class="metric-label">知识文档</div>
+              <div class="metric-value">&mdash;</div>
+              <div class="metric-detail"></div>
+            </div>
+            <div class="metric-card skeleton" data-metric="testset">
+              <div class="metric-label">测试问题</div>
+              <div class="metric-value">&mdash;</div>
+              <div class="metric-detail"></div>
+            </div>
+            <div class="metric-card skeleton" data-metric="model">
+              <div class="metric-label">活跃模型</div>
+              <div class="metric-value">&mdash;</div>
+              <div class="metric-detail"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- One-Click Pipeline -->
+        <section class="panel pipeline-panel" aria-label="一键优化">
+          <div class="panel-head-row">
+            <h2 class="panel-heading">一键优化</h2>
+          </div>
+
+          <!-- Upload zone (shown before files are uploaded) -->
+          <div class="pipeline-upload-zone" id="pipeline-upload-zone">
+            <svg width="40" height="40" viewBox="0 0 40 40" fill="none"><path d="M20 8v16M12 16l8-8 8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 26v4a2 2 0 002 2h20a2 2 0 002-2v-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            <span class="upload-zone-title">拖拽文件到此处（多选）</span>
+            <span class="upload-zone-hint">支持 PDF / TXT / Markdown 文件，不支持文件夹</span>
+            <label class="btn btn-primary btn-sm upload-btn" style="margin-top:12px">
+              选择文件
+              <input type="file" id="pipeline-upload-input" accept=".pdf,.txt,.md" hidden multiple>
+            </label>
+          </div>
+
+          <!-- Uploaded files display (shown after upload) -->
+          <div class="pipeline-files" id="pipeline-files" hidden>
+            <div class="pipeline-files-header">
+              <span class="pipeline-files-count" id="pipeline-files-count">0 个文件</span>
+              <button class="btn btn-ghost btn-sm" id="pipeline-files-reset">重新上传</button>
+            </div>
+            <div class="pipeline-files-list" id="pipeline-files-list"></div>
+          </div>
+
+          <!-- Config (shown after upload) -->
+          <div class="pipeline-config" id="pipeline-config" hidden>
+            <div class="inline-form-grid">
+              <label class="inline-field">
+                <span>生成问题数</span>
+                <input type="number" id="pipeline-testgen-count" value="20" min="5" max="200">
+              </label>
+              <label class="inline-field">
+                <span>搜索策略</span>
+                <select id="pipeline-strategy" class="inline-select">
+                  <option value="bayesian">Bayesian (推荐)</option>
+                  <option value="grid">Grid Search (全量)</option>
+                </select>
+              </label>
+              <label class="inline-field inline-field-check">
+                <input type="checkbox" id="pipeline-ragas">
+                <span>LLM Judge 评测 (慢)</span>
+              </label>
+            </div>
+            <div class="pipeline-models-summary" id="pipeline-models-summary"></div>
+            <div class="inline-form-actions">
+              <button class="btn btn-accent" id="pipeline-start">开始一键优化</button>
+            </div>
+          </div>
+
+          <!-- Pipeline status message (always visible within panel) -->
+          <div class="inline-form-msg" id="pipeline-msg" hidden></div>
+
+          <!-- Progress steps (shown while running) -->
+          <div class="pipeline-steps" id="pipeline-steps" hidden>
+            <div class="pipeline-step" data-step="0">
+              <span class="step-icon" id="step-0-icon">○</span>
+              <span class="step-label">解析文档</span>
+              <span class="step-msg" id="step-0-msg"></span>
+            </div>
+            <div class="pipeline-step" data-step="1">
+              <span class="step-icon" id="step-1-icon">○</span>
+              <span class="step-label">生成测试集</span>
+              <span class="step-msg" id="step-1-msg"></span>
+            </div>
+            <div class="pipeline-step" data-step="2">
+              <span class="step-icon" id="step-2-icon">○</span>
+              <span class="step-label">评测全量组合</span>
+              <span class="step-msg" id="step-2-msg"></span>
+            </div>
+            <div class="pipeline-step" data-step="3">
+              <span class="step-icon" id="step-3-icon">○</span>
+              <span class="step-label">输出最优配置</span>
+              <span class="step-msg" id="step-3-msg"></span>
+            </div>
+          </div>
+
+          <!-- Result (shown on completion) -->
+          <div class="pipeline-result" id="pipeline-result" hidden>
+            <div class="pipeline-best" id="pipeline-best"></div>
+          </div>
+        </section>
+
+        <!-- Quick QA -->
+        <section class="panel qa-panel" aria-label="快速提问">
+          <h2 class="panel-heading">快速提问</h2>
+          <form class="qa-form" id="qa-form">
+            <div class="qa-input-row">
+              <input type="text" class="qa-input" id="qa-input" placeholder="输入问题，测试当前 RAG 配置…" autocomplete="off">
+              <div class="qa-controls">
+                <label class="toggle" title="启用 Reranker">
+                  <input type="checkbox" id="qa-reranker">
+                  <span class="toggle-track"><span class="toggle-knob"></span></span>
+                  <span class="toggle-label">Reranker</span>
+                </label>
+                <button type="submit" class="btn btn-primary" id="qa-submit">发送</button>
+              </div>
+            </div>
+          </form>
+          <div class="qa-result" id="qa-result" hidden>
+            <div class="qa-answer" id="qa-answer"></div>
+            <div class="qa-sources" id="qa-sources"></div>
+            <div class="qa-meta" id="qa-meta"></div>
+          </div>
+        </section>
+
+        <!-- Recent Results -->
+        <section class="panel results-panel" aria-label="最近结果">
+          <div class="panel-head-row">
+            <h2 class="panel-heading">评测结果</h2>
+            <button class="btn btn-ghost btn-sm" id="results-refresh">刷新</button>
+          </div>
+          <div class="results-list" id="results-list">
+            <div class="empty-state">加载中…</div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- ═══ Evaluation View ═══ -->
+    <div class="view" id="view-evaluation" hidden>
+      <div class="view-content">
+
+        <!-- Model Selection -->
+        <section class="panel" aria-label="模型选择">
+          <div class="panel-head-row">
+            <h2 class="panel-heading">模型选择</h2>
+            <button class="btn btn-ghost btn-sm" id="cmp-add-model-btn">+ 添加模型</button>
+          </div>
+          <div class="model-grid" id="cmp-model-grid">
+            <div class="empty-state">加载中…</div>
+          </div>
+          <div class="inline-form" id="cmp-add-model-form" hidden>
+            <h3 class="inline-form-title">注册新模型</h3>
+            <div class="inline-form-grid">
+              <label class="inline-field">
+                <span>短名称</span>
+                <input type="text" id="new-model-name" placeholder="e.g. e5-large" autocomplete="off">
+              </label>
+              <label class="inline-field">
+                <span>HF Model ID</span>
+                <input type="text" id="new-model-hfid" placeholder="e.g. intfloat/e5-large" autocomplete="off">
+              </label>
+              <label class="inline-field">
+                <span>维度</span>
+                <input type="number" id="new-model-dim" value="1024" min="64" max="4096">
+              </label>
+              <label class="inline-field inline-field-check">
+                <input type="checkbox" id="new-model-trust">
+                <span>Trust Remote Code</span>
+              </label>
+            </div>
+            <div class="inline-form-actions">
+              <button class="btn btn-primary btn-sm" id="new-model-submit">注册并验证</button>
+              <button class="btn btn-ghost btn-sm" id="new-model-cancel">取消</button>
+            </div>
+            <div class="inline-form-msg" id="new-model-msg" hidden></div>
+          </div>
+        </section>
+
+        <!-- Strategy Configuration -->
+        <section class="panel" aria-label="策略配置">
+          <h2 class="panel-heading">策略配置</h2>
+          <div class="strategy-groups">
+            <div class="strategy-group">
+              <div class="strategy-label">搜索策略</div>
+              <div class="strategy-options" id="cmp-strategy">
+                <label class="chip"><input type="radio" name="strategy" value="grid" checked> Grid Search</label>
+                <label class="chip"><input type="radio" name="strategy" value="bayesian"> Bayesian</label>
+              </div>
+            </div>
+            <div class="strategy-group">
+              <div class="strategy-label">Chunk Size</div>
+              <div class="strategy-options" id="cmp-chunks">
+                <label class="chip"><input type="checkbox" value="256"> 256</label>
+                <label class="chip"><input type="checkbox" value="512" checked> 512</label>
+                <label class="chip"><input type="checkbox" value="1024" checked> 1024</label>
+                <label class="chip"><input type="checkbox" value="2048"> 2048</label>
+              </div>
+            </div>
+            <div class="strategy-group">
+              <div class="strategy-label">Top-K</div>
+              <div class="strategy-options" id="cmp-topk">
+                <label class="chip"><input type="checkbox" value="3"> 3</label>
+                <label class="chip"><input type="checkbox" value="5" checked> 5</label>
+                <label class="chip"><input type="checkbox" value="10"> 10</label>
+                <label class="chip"><input type="checkbox" value="20"> 20</label>
+              </div>
+            </div>
+            <div class="strategy-group">
+              <div class="strategy-label">Reranker</div>
+              <div class="strategy-options" id="cmp-reranker">
+                <label class="chip"><input type="checkbox" value="true" checked> ON</label>
+                <label class="chip"><input type="checkbox" value="false" checked> OFF</label>
+              </div>
+            </div>
+            <div class="strategy-group">
+              <div class="strategy-label">LLM Judge</div>
+              <div class="strategy-options" id="cmp-ragas">
+                <label class="chip"><input type="checkbox" value="true"> ON</label>
+                <label class="chip"><input type="checkbox" value="false" checked> OFF</label>
+              </div>
+            </div>
+          </div>
+          <div class="cmp-actions">
+            <div class="exp-counter" id="cmp-exp-count">预计实验数: 0</div>
+            <div class="cmp-btns">
+              <button class="btn btn-primary" id="cmp-run" disabled>运行对比</button>
+              <button class="btn btn-ghost" id="cmp-reset">重置</button>
+            </div>
+          </div>
+          <div class="cmp-progress" id="cmp-progress" hidden>
+            <div class="cmp-progress-bar"><div class="cmp-progress-fill" id="cmp-progress-fill"></div></div>
+            <div class="cmp-progress-text" id="cmp-progress-text">正在运行…</div>
+          </div>
+        </section>
+
+        <!-- Comparison Results -->
+        <section class="panel" aria-label="对比结果" id="cmp-results-panel" hidden>
+          <div class="panel-head-row">
+            <h2 class="panel-heading">对比结果</h2>
+            <span class="cmp-best-badge" id="cmp-best-badge"></span>
+          </div>
+          <div class="result-subtabs" id="cmp-result-tabs">
+            <button class="subtab-btn active" data-view="bar">柱状图</button>
+            <button class="subtab-btn" data-view="radar">雷达图</button>
+            <button class="subtab-btn" data-view="heatmap">热力图</button>
+            <button class="subtab-btn" data-view="table">排名表</button>
+          </div>
+          <div class="cmp-result-view" id="cmp-result-view">
+            <div class="chart-wrap" id="cmp-chart-wrap">
+              <canvas id="cmp-chart"></canvas>
+            </div>
+            <div class="cmp-heatmap" id="cmp-heatmap" hidden></div>
+            <div class="cmp-table-wrap" id="cmp-table-wrap" hidden></div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- ═══ Resources View ═══ -->
+    <div class="view" id="view-resources" hidden>
+      <div class="view-content">
+
+        <!-- Documents -->
+        <section class="panel" aria-label="文档管理">
+          <div class="panel-head-row">
+            <h2 class="panel-heading">知识文档</h2>
+            <label class="btn btn-primary btn-sm upload-btn">
+              上传文档
+              <input type="file" id="doc-upload-input" accept=".pdf,.txt,.md" hidden multiple>
+            </label>
+          </div>
+          <div class="upload-zone" id="doc-upload-zone">
+            <svg width="32" height="32" viewBox="0 0 32 32" fill="none"><path d="M16 6v14M10 12l6-6 6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M6 20v4a2 2 0 002 2h16a2 2 0 002-2v-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            <span>拖拽 PDF / TXT / Markdown 到此处上传</span>
+          </div>
+          <div id="doc-upload-msg" class="inline-form-msg" hidden></div>
+          <div class="doc-list" id="doc-list">
+            <div class="empty-state">加载中…</div>
+          </div>
+        </section>
+
+        <!-- Index -->
+        <section class="panel" aria-label="索引管理">
+          <div class="panel-head-row">
+            <h2 class="panel-heading">向量索引</h2>
+            <button class="btn btn-primary btn-sm" id="index-build-btn">构建索引</button>
+          </div>
+          <div class="index-status" id="index-status">
+            <div class="empty-state">加载中…</div>
+          </div>
+          <div class="index-build-form" id="index-build-form" hidden>
+            <div class="inline-form-grid">
+              <label class="inline-field">
+                <span>Embedding 模型</span>
+                <select id="index-model-select" class="inline-select"></select>
+              </label>
+              <label class="inline-field">
+                <span>Chunk Size</span>
+                <input type="number" id="index-chunk-size" value="512" min="128" max="4096">
+              </label>
+              <label class="inline-field">
+                <span>索引类型</span>
+                <select id="index-type-select" class="inline-select">
+                  <option value="flat">Flat (精确搜索)</option>
+                  <option value="hnsw">HNSW (图搜索，快)</option>
+                  <option value="ivf">IVF (聚类，大数据集)</option>
+                </select>
+              </label>
+            </div>
+            <div class="inline-form-actions">
+              <button class="btn btn-primary btn-sm" id="index-build-submit">确认构建</button>
+              <button class="btn btn-ghost btn-sm" id="index-build-cancel">取消</button>
+            </div>
+          </div>
+          <div id="index-build-msg" class="inline-form-msg" hidden></div>
+        </section>
+
+        <!-- Test Set -->
+        <section class="panel" aria-label="测试集">
+          <div class="panel-head-row">
+            <h2 class="panel-heading">测试集</h2>
+            <div class="panel-head-actions">
+              <label class="btn btn-ghost btn-sm upload-btn">
+                上传 JSON
+                <input type="file" id="testset-upload-input" accept=".json" hidden>
+              </label>
+              <button class="btn btn-primary btn-sm" id="testgen-btn">自动生成</button>
+            </div>
+          </div>
+          <div class="testset-info" id="testset-info">
+            <div class="empty-state">加载中…</div>
+          </div>
+          <div class="inline-form" id="testgen-form" hidden>
+            <h3 class="inline-form-title">自动生成测试问题</h3>
+            <div class="inline-form-grid">
+              <label class="inline-field">
+                <span>问题数量</span>
+                <input type="number" id="testgen-count" value="20" min="5" max="200">
+              </label>
+              <div class="inline-field inline-field-chips">
+                <span>问题类型</span>
+                <div class="strategy-options" id="testgen-types">
+                  <label class="chip"><input type="checkbox" value="factual" checked> 事实型</label>
+                  <label class="chip"><input type="checkbox" value="reasoning" checked> 推理型</label>
+                  <label class="chip"><input type="checkbox" value="definition" checked> 定义型</label>
+                </div>
+              </div>
+            </div>
+            <div class="inline-form-actions">
+              <button class="btn btn-primary btn-sm" id="testgen-start">开始生成</button>
+              <button class="btn btn-ghost btn-sm" id="testgen-cancel">取消</button>
+            </div>
+            <div class="testgen-progress" id="testgen-progress" hidden>
+              <div class="cmp-progress-bar"><div class="cmp-progress-fill" id="testgen-progress-fill"></div></div>
+              <div class="cmp-progress-text" id="testgen-progress-text"></div>
+            </div>
+            <div class="inline-form-msg" id="testgen-msg" hidden></div>
+          </div>
+        </section>
+
+        <!-- Results Management -->
+        <section class="panel" aria-label="结果管理">
+          <div class="panel-head-row">
+            <h2 class="panel-heading">评测结果</h2>
+            <button class="btn btn-ghost btn-sm" id="res-refresh">刷新</button>
+          </div>
+          <div class="results-mgmt-list" id="results-mgmt-list">
+            <div class="empty-state">加载中…</div>
+          </div>
+        </section>
+
+        <!-- System Info -->
+        <section class="panel" aria-label="系统信息">
+          <h2 class="panel-heading">系统信息</h2>
+          <div class="sys-info" id="sys-info">
+            <div class="empty-state">加载中…</div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+  </div><!-- /main-area -->
+</div><!-- /app-shell -->
+
+<!-- Detail Drawer (shared across views) -->
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+<aside class="drawer" id="drawer">
+  <div class="drawer-header">
+    <h3 class="drawer-title" id="drawer-title">详情</h3>
+    <div class="drawer-header-actions">
+      <button class="btn btn-ghost btn-sm" id="export-pdf-btn" title="导出 PDF">导出 PDF</button>
+      <button class="btn btn-ghost btn-sm" id="export-word-btn" title="导出 Word">导出 Word</button>
+      <button class="btn btn-ghost btn-sm" id="drawer-close">关闭</button>
+    </div>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+</aside>
+
+<!-- Config bar -->
+<footer class="config-bar" id="config-bar">
+  <div class="config-bar-inner">
+    <span class="config-item" id="cfg-model">模型: …</span>
+    <span class="config-sep"></span>
+    <span class="config-item" id="cfg-chunk">Chunk: …</span>
+    <span class="config-sep"></span>
+    <span class="config-item" id="cfg-topk">Top-K: …</span>
+    <span class="config-sep"></span>
+    <span class="config-item" id="cfg-reranker">Reranker: …</span>
+  </div>
+</footer>
+
+<script src="/static/js/dashboard.js"></script>
+</body>
+</html>

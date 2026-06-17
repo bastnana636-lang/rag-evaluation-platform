@@ -1,0 +1,44 @@
+# Environment
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+*.crdownload
+
+# Project data (large generated files)
+data/vector_store/*.faiss
+data/vector_store/*.pkl
+data/uploads/
+data/results/
+data/testset/pipeline_*.json
+
+# Machine learning models
+新建文件夹/
+*.safetensors
+*.bin
+*.pth
+*.pt
+
+# External tools
+impeccable-cli-v3.0.1/
+
+# Claude Code
+.claude/
+
+# Misc
+*.docx
+!改进方案.docx
