@@ -6,7 +6,7 @@ Loads from config/settings.yaml, .env, and environment variables.
 
 import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import yaml
 from pydantic_settings import BaseSettings
@@ -22,6 +22,10 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 class Settings(BaseSettings):
     """Application settings loaded from YAML + environment variables."""
+
+    # --- Runtime ---
+    app_env: Literal["development", "test", "production"] = "development"
+    log_level: Literal["critical", "error", "warning", "info", "debug", "trace"] = "info"
 
     # --- LLM ---
     deepseek_api_key: str = ""
@@ -45,6 +49,10 @@ class Settings(BaseSettings):
     # --- API ---
     api_host: str = "0.0.0.0"
     api_port: int = 8000
+    api_workers: int = 1
+    cors_origins: str = "http://localhost:8000,http://127.0.0.1:8000"
+    proxy_headers: bool = True
+    forwarded_allow_ips: str = "127.0.0.1"
 
     # --- Paths ---
     documents_path: str = "agent_docs"
@@ -52,7 +60,16 @@ class Settings(BaseSettings):
     results_path: str = "data/results"
     vector_store_path: str = "data/vector_store"
 
-    model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
+    model_config = {
+        "env_file": PROJECT_ROOT / ".env",
+        "env_file_encoding": "utf-8",
+        "extra": "ignore",
+    }
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        """Return normalized origins from the comma-separated setting."""
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
 
 def _load_yaml_config() -> dict[str, Any]:

@@ -54,36 +54,35 @@
 - DeepSeek API Key
 - 本地 HuggingFace 模型缓存（BGE-M3 / GTE / Jina / BGE-Reranker）
 
-### 1. 安装依赖
+### 1. 初始化环境（仅首次）
 
 ```bash
-pip install -r requirements.txt
+./scripts/setup.sh
 ```
+
+该命令会创建项目专用的 `.venv`、安装依赖，并在缺失时从 `.env.example` 创建 `.env`。
 
 ### 2. 配置 API Key
 
 ```bash
-cp .env.example .env
 # 编辑 .env，填入 DEEPSEEK_API_KEY
 ```
 
 ### 3. 启动
 
-**macOS / Linux**：
 ```bash
-bash start.sh
-# 或
-python3 start.py
-# 或
-python3 run.py serve
+./start.sh
 ```
 
-**Windows**：
-```bat
-double-click start.bat
-# 或
-python start.py
+开发时启用热重载：
+
+```bash
+./start.sh --dev
 ```
+
+生产环境通过 `.env` 设置 `APP_ENV=production`、受信任的
+`CORS_ORIGINS` 和 `FORWARDED_ALLOW_IPS`，再使用同一个入口启动。生产环境通常由
+systemd、Supervisor 或容器编排平台负责进程守护，并在前方配置反向代理。
 
 ### 4. 访问
 
@@ -95,8 +94,9 @@ python start.py
 
 ```
 .
-├── start.bat / start.py          # 一键启动
-├── run.py                        # CLI 入口（serve/ingest/index/ask/evaluate/benchmark）
+├── start.sh                      # 唯一服务启动入口
+├── scripts/setup.sh              # 首次环境初始化
+├── run.py                        # 内部 CLI（serve/ingest/index/ask/evaluate/benchmark）
 ├── requirements.txt              # Python 依赖
 ├── config/
 │   └── settings.yaml             # 默认配置（LLM/Embedding/Chunk/Retrieval/索引）

@@ -42,13 +42,34 @@ def cmd_serve(args):
     """Start the FastAPI server."""
     import uvicorn
     from src.config import get_settings
+
     settings = get_settings()
-    logger.info(f"Starting server on {settings.api_host}:{settings.api_port}")
+    host = args.host or settings.api_host
+    port = args.port or settings.api_port
+    workers = args.workers or settings.api_workers
+
+    if args.dev and workers != 1:
+        raise SystemExit("--dev cannot be combined with multiple workers")
+    if settings.app_env == "production" and not settings.deepseek_api_key:
+        raise SystemExit("DEEPSEEK_API_KEY is required when APP_ENV=production")
+
+    logger.info(
+        "Starting {} server on {}:{} (workers={}, reload={})",
+        settings.app_env,
+        host,
+        port,
+        workers,
+        args.dev,
+    )
     uvicorn.run(
         "src.api.main:app",
-        host=settings.api_host,
-        port=args.port or settings.api_port,
+        host=host,
+        port=port,
         reload=args.dev,
+        workers=workers,
+        log_level=args.log_level or settings.log_level,
+        proxy_headers=settings.proxy_headers,
+        forwarded_allow_ips=settings.forwarded_allow_ips,
     )
 
 
@@ -265,8 +286,15 @@ def main():
 
     # serve
     p_serve = subparsers.add_parser("serve", help="Start API server")
+    p_serve.add_argument("--host", help="Bind host (defaults to API_HOST)")
     p_serve.add_argument("--port", type=int, help="Server port")
     p_serve.add_argument("--dev", action="store_true", help="Enable auto-reload")
+    p_serve.add_argument("--workers", type=int, help="Worker process count")
+    p_serve.add_argument(
+        "--log-level",
+        choices=["critical", "error", "warning", "info", "debug", "trace"],
+        help="Uvicorn log level",
+    )
 
     # ingest
     p_ingest = subparsers.add_parser("ingest", help="Run document ingestion")
