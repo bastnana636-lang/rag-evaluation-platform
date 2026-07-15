@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional
 
 from loguru import logger
@@ -26,6 +27,9 @@ from src.evaluation import (
     EvaluationReport,
     TestQuestion,
 )
+from src.runtime import document_fingerprint, experiment_manifest, stable_hash
+from src.config import resolve_path
+from src.config import get_settings
 
 
 # ── Data Models ──────────────────────────────────────────────
@@ -49,6 +53,7 @@ class ExperimentOutcome:
     total_questions: int = 0
     experiment_config: dict = field(default_factory=dict)
     report: Optional[EvaluationReport] = None
+    manifest: dict = field(default_factory=dict)
 
 
 # ── Ingestion Cache ──────────────────────────────────────────
@@ -64,7 +69,13 @@ def get_or_create_ingestion(
 
     Shared by both BenchmarkRunner and ComparisonRunner.
     """
-    cache_key = f"{chunk_size}_{chunk_overlap}"
+    dataset_hash = document_fingerprint(documents_dir)
+    cache_key = stable_hash({
+        "dataset": dataset_hash,
+        "chunk_size": chunk_size,
+        "chunk_overlap": chunk_overlap,
+        "splitter": "recursive-v1",
+    })
     if cache_key in cache:
         return cache[cache_key]
 
@@ -91,6 +102,10 @@ def run_single_experiment(
     reranker_model: str = "bge-reranker-v2-m3",
     label_prefix: str = "",
     compute_ragas: bool = False,
+    fetch_k_multiplier: int = 3,
+    reranker_top_n: int | None = None,
+    random_seed: int = 42,
+    cancel_check=None,
 ) -> ExperimentOutcome:
     """Execute a single experiment configuration.
 
@@ -127,7 +142,28 @@ def run_single_experiment(
         # 2. Embedding & Index building
         t_index = time.time()
         embedding = create_embedding(model_name)
-        store = build_index_from_results(embedding, ingestion_results)
+        dataset_hash = document_fingerprint(documents_dir)
+        index_key = stable_hash({
+            "dataset": dataset_hash,
+            "model": model_name,
+            "model_revision": getattr(embedding, "hf_model_id", model_name),
+            "dimension": embedding.dimension,
+            "chunk_size": chunk_size,
+            "overlap": overlap,
+            "index_type": "flat",
+        })
+        index_path = resolve_path(f"data/cache/indexes/{index_key}/index")
+        cache_exists = Path(str(index_path) + ".faiss").exists() and Path(str(index_path) + ".json").exists()
+        if cache_exists:
+            try:
+                store = FAISSVectorStore(dimension=embedding.dimension)
+                store.load(str(index_path))
+            except Exception as exc:
+                logger.warning("Ignoring invalid index cache {}: {}", index_key, exc)
+                cache_exists = False
+        if not cache_exists:
+            index_path.parent.mkdir(parents=True, exist_ok=True)
+            store = build_index_from_results(embedding, ingestion_results, str(index_path))
         indexing_time = time.time() - t_index
 
         # 3. Reranker (optional)
@@ -147,11 +183,18 @@ def run_single_experiment(
         rag = RAGPipeline(retrieval, llm)
 
         # 6. Evaluation
-        eval_pipeline = EvaluationPipeline(rag, test_questions, llm)
+        settings = get_settings()
+        judge = DeepSeekClient(model=settings.deepseek_judge_model) if settings.deepseek_judge_model else llm
+        if compute_ragas and judge.model == llm.model:
+            logger.warning("Generator and judge use the same model; configure DEEPSEEK_JUDGE_MODEL to reduce evaluation bias")
+        eval_pipeline = EvaluationPipeline(rag, test_questions, judge)
         eval_report = eval_pipeline.run(
             top_k=top_k,
             use_reranker=use_reranker,
             compute_ragas=compute_ragas,
+            fetch_k=top_k * fetch_k_multiplier,
+            reranker_top_n=reranker_top_n,
+            cancel_check=cancel_check,
         )
 
         # Extract metrics
@@ -170,8 +213,11 @@ def run_single_experiment(
             "reranker_model": reranker_model if use_reranker else "",
             "top_k": top_k,
             "index_count": store.count,
+            "fetch_k_multiplier": fetch_k_multiplier,
+            "reranker_top_n": reranker_top_n or top_k,
         }
         eval_report.experiment_config = experiment_config
+        manifest = experiment_manifest(experiment_config, dataset_hash, random_seed)
 
         return ExperimentOutcome(
             label=label,
@@ -187,6 +233,7 @@ def run_single_experiment(
             total_questions=eval_report.total_questions,
             experiment_config=experiment_config,
             report=eval_report,
+            manifest=manifest,
         )
 
     except Exception as e:

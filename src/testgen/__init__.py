@@ -38,6 +38,7 @@ class TestGenConfig:
     )
     chunk_sample_size: int = 50
     batch_size: int = 3  # chunks per LLM call
+    random_seed: int = 42
 
 
 @dataclass
@@ -50,6 +51,8 @@ class GeneratedQuestion:
     difficulty: str  # easy / medium / hard
     source_chunk_id: str = ""
     question_type: str = ""
+    evidence_text: str = ""
+    source_document: str = ""
 
 
 # ── Test Generation Engine ───────────────────────────────────
@@ -75,8 +78,8 @@ class TestGenEngine:
 文档片段：
 {chunks}
 
-请生成 {count} 个事实型问题。返回 JSON 数组格式：
-[{{"question": "问题", "ground_truth": "标准答案", "difficulty": "{difficulty}"}}]
+请生成 {count} 个事实型问题。每题必须返回其唯一主要证据片段 ID 和原文证据。返回 JSON 数组格式：
+[{{"question": "问题", "ground_truth": "标准答案", "difficulty": "{difficulty}", "source_chunk_id": "片段ID", "evidence_text": "支持答案的原文"}}]
 
 只返回 JSON，不要其他内容。""",
 
@@ -91,8 +94,8 @@ class TestGenEngine:
 文档片段：
 {chunks}
 
-请生成 {count} 个推理型问题。返回 JSON 数组格式：
-[{{"question": "问题", "ground_truth": "标准答案", "difficulty": "{difficulty}"}}]
+请生成 {count} 个推理型问题。返回 JSON 数组格式，并标注主要证据：
+[{{"question": "问题", "ground_truth": "标准答案", "difficulty": "{difficulty}", "source_chunk_id": "片段ID", "evidence_text": "支持答案的原文"}}]
 
 只返回 JSON，不要其他内容。""",
 
@@ -107,8 +110,8 @@ class TestGenEngine:
 文档片段：
 {chunks}
 
-请生成 {count} 个定义型问题。返回 JSON 数组格式：
-[{{"question": "问题", "ground_truth": "标准答案", "difficulty": "{difficulty}"}}]
+请生成 {count} 个定义型问题。返回 JSON 数组格式，并标注证据：
+[{{"question": "问题", "ground_truth": "标准答案", "difficulty": "{difficulty}", "source_chunk_id": "片段ID", "evidence_text": "支持答案的原文"}}]
 
 只返回 JSON，不要其他内容。"""
     }
@@ -154,9 +157,11 @@ class TestGenEngine:
             f"{min(config.chunk_sample_size, len(chunks))} chunks"
         )
 
-        # Sample chunks
+        rng = random.Random(config.random_seed)
+
+        # Sample chunks deterministically
         sample_size = min(config.chunk_sample_size, len(chunks))
-        sampled = random.sample(chunks, sample_size)
+        sampled = rng.sample(chunks, sample_size)
 
         # Compute question type distribution
         type_counts = {}
@@ -180,12 +185,13 @@ class TestGenEngine:
                 continue
 
             questions = self._generate_for_type(
-                qtype, count, sampled, config
+                qtype, count, sampled, config, rng
             )
             all_questions.extend(questions)
 
         # Deduplicate
         all_questions = self._deduplicate(all_questions)
+        all_questions = self._quality_filter(all_questions)
 
         # Trim to target count
         all_questions = all_questions[: config.question_count]
@@ -204,6 +210,7 @@ class TestGenEngine:
         count: int,
         chunks: list[Chunk],
         config: TestGenConfig,
+        rng: random.Random,
     ) -> list[GeneratedQuestion]:
         """Generate questions of a specific type."""
         questions: list[GeneratedQuestion] = []
@@ -216,15 +223,14 @@ class TestGenEngine:
         for i in range(0, count, max(1, batch_size)):
             batch_count = min(batch_size, count - i)
             # Pick random difficulty for this batch
-            difficulty = random.choices(diff_choices, weights=diff_weights, k=1)[0]
+            difficulty = rng.choices(diff_choices, weights=diff_weights, k=1)[0]
 
             # Pick random chunks for this batch
-            batch_chunks = random.sample(
+            batch_chunks = rng.sample(
                 chunks, min(config.batch_size + 2, len(chunks))
             )
             chunk_texts = "\n\n---\n\n".join(
-                f"[片段 {j + 1}] {c.text[:800]}"
-                for j, c in enumerate(batch_chunks)
+                f"[chunk_id={c.id}] {c.text[:800]}" for c in batch_chunks
             )
 
             prompt = self._TYPE_PROMPTS.get(qtype, self._TYPE_PROMPTS["factual"]).format(
@@ -243,14 +249,20 @@ class TestGenEngine:
                 parsed = self._parse_llm_response(raw)
 
                 for item in parsed:
+                    source_id = item.get("source_chunk_id", "")
+                    source_chunk = next((c for c in batch_chunks if c.id == source_id), None)
+                    if source_chunk is None:
+                        source_chunk = batch_chunks[0] if batch_chunks else None
                     questions.append(
                         GeneratedQuestion(
                             question=item.get("question", "").strip(),
                             ground_truth=item.get("ground_truth", "").strip(),
                             category=qtype,
                             difficulty=item.get("difficulty", difficulty),
-                            source_chunk_id=batch_chunks[0].id if batch_chunks else "",
+                            source_chunk_id=source_chunk.id if source_chunk else "",
                             question_type=qtype,
+                            evidence_text=item.get("evidence_text", "").strip() or (source_chunk.text[:800] if source_chunk else ""),
+                            source_document=(source_chunk.metadata.get("source", "") if source_chunk else ""),
                         )
                     )
 
@@ -353,6 +365,24 @@ class TestGenEngine:
             logger.info(f"Deduplicated: removed {removed} similar questions")
 
         return unique
+
+    @staticmethod
+    def _quality_filter(questions: list[GeneratedQuestion]) -> list[GeneratedQuestion]:
+        """Reject incomplete, unsupported, or trivially malformed generated items."""
+        accepted = []
+        for item in questions:
+            if len(item.question.strip()) < 6 or len(item.ground_truth.strip()) < 2:
+                continue
+            if not item.source_chunk_id or not item.evidence_text.strip():
+                continue
+            answer_tokens = set(re.findall(r'[一-鿿]|[a-zA-Z0-9_]+', item.ground_truth.lower()))
+            evidence_tokens = set(re.findall(r'[一-鿿]|[a-zA-Z0-9_]+', item.evidence_text.lower()))
+            if answer_tokens and len(answer_tokens & evidence_tokens) / len(answer_tokens) < 0.25:
+                continue
+            accepted.append(item)
+        if len(accepted) != len(questions):
+            logger.info("Quality filter kept {}/{} generated questions", len(accepted), len(questions))
+        return accepted
 
 
 # ── Convenience Functions ────────────────────────────────────

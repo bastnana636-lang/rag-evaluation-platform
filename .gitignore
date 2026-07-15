@@ -24,6 +24,8 @@ data/vector_store/*.faiss
 data/vector_store/*.pkl
 data/uploads/
 data/results/
+data/cache/
+data/runtime.sqlite3*
 data/testset/pipeline_*.json
 
 # Machine learning models

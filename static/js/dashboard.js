@@ -56,6 +56,19 @@ const API = {
   },
 };
 
+async function waitForJob(jobId, onProgress = () => {}) {
+  while (true) {
+    const job = await API.get(`/api/jobs/${encodeURIComponent(jobId)}`);
+    onProgress(job);
+    if (job.status === 'completed') return job.result;
+    if (job.status === 'failed') throw new Error(job.error || '后台任务失败');
+    if (job.status === 'cancelled' || job.status === 'interrupted') {
+      throw new Error(job.message || `任务状态: ${job.status}`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+}
+
 /* ── DOM Ref helpers ──────────────────────────────────────── */
 
 const $ = (sel) => document.querySelector(sel);
@@ -566,13 +579,18 @@ const ComparisonBuilder = {
     $('#cmp-results-panel').hidden = true;
 
     try {
-      const data = await API.post('/api/comparison', {
+      const queued = await API.post('/api/comparison', {
         embedding_models: embeddingModels,
         chunk_sizes: chunkSizes.map(Number),
         top_k_values: topKValues.map(Number),
         use_reranker_options: rerankerOptions,
         compute_ragas: computeRagas,
         strategy: strategy,
+      });
+      const data = await waitForJob(queued.job_id, job => {
+        const percent = Math.max(10, Math.round((job.progress || 0) * 100));
+        $('#cmp-progress-fill').style.width = `${percent}%`;
+        $('#cmp-progress-text').textContent = job.message || '后台评测中…';
       });
       $('#cmp-progress-fill').style.width = '100%';
       $('#cmp-progress-text').textContent = `完成！${total} 个实验，耗时 ${data.total_time_s?.toFixed(1)}s`;

@@ -50,6 +50,11 @@ def cmd_serve(args):
 
     if args.dev and workers != 1:
         raise SystemExit("--dev cannot be combined with multiple workers")
+    if workers != 1:
+        raise SystemExit(
+            "API_WORKERS must remain 1: model state is process-local. "
+            "Scale background evaluation workers instead of API workers."
+        )
     if settings.app_env == "production" and not settings.deepseek_api_key:
         raise SystemExit("DEEPSEEK_API_KEY is required when APP_ENV=production")
 

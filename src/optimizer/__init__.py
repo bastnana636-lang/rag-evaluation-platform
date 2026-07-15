@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 
 from loguru import logger
-from skopt import gp_minimize
+from skopt import forest_minimize
 from skopt.space import Categorical, Integer
 from skopt.utils import use_named_args
 
@@ -89,12 +89,14 @@ class BayesianOptimizer:
         n_initial: int = 5,
         n_iterations: int = 15,
         reranker_model: str = "bge-reranker-v2-m3",
+        random_state: int = 42,
     ):
         self.search_space = search_space
         self.objective_metric = objective_metric
         self.n_initial = n_initial
         self.n_iterations = n_iterations
         self.reranker_model = reranker_model
+        self.random_state = random_state
         self._all_combinations = self._enumerate_all()
         self._evaluated: set[str] = set()
 
@@ -222,6 +224,10 @@ class BayesianOptimizer:
                 clear_embedding_cache()
 
         else:
+            # Use a deterministic pilot subset for screening, then fully evaluate
+            # the finalists. This is successive halving for expensive RAG runs.
+            pilot_count = min(len(test_questions), max(12, len(test_questions) // 3))
+            pilot_questions = sorted(test_questions, key=lambda q: q.id)[:pilot_count]
             # Run Bayesian optimization with skopt
             @use_named_args(self._dimensions)
             def _objective(**params) -> float:
@@ -246,7 +252,7 @@ class BayesianOptimizer:
                     return 0
 
                 metrics = self._evaluate_point(
-                    point, test_questions, documents_dir, ingestion_cache
+                    point, pilot_questions, documents_dir, ingestion_cache
                 )
                 evaluated_points.append((point, metrics))
                 self._evaluated.add(point_key)
@@ -256,12 +262,12 @@ class BayesianOptimizer:
                 return -score  # skopt minimizes, we want to maximize
 
             try:
-                result = gp_minimize(
+                result = forest_minimize(
                     func=_objective,
                     dimensions=self._dimensions,
                     n_calls=self.n_initial + self.n_iterations,
                     n_initial_points=self.n_initial,
-                    random_state=42,
+                    random_state=self.random_state,
                     n_jobs=1,  # Sequential to avoid GPU conflicts
                     verbose=False,
                 )
@@ -269,9 +275,22 @@ class BayesianOptimizer:
                     f"Bayesian opt complete: {len(result.func_vals)} evaluations, "
                     f"best score: {-result.fun:.4f}"
                 )
+                finalists = sorted(
+                    evaluated_points,
+                    key=lambda item: item[1].get(self.objective_metric, 0),
+                    reverse=True,
+                )[: min(5, len(evaluated_points))]
+                finalist_labels = {point.label for point, _ in finalists}
+                evaluated_points = [item for item in evaluated_points if item[0].label not in finalist_labels]
+                for point, _ in finalists:
+                    full_metrics = self._evaluate_point(
+                        point, test_questions, documents_dir, ingestion_cache
+                    )
+                    evaluated_points.append((point, full_metrics))
+                    clear_embedding_cache()
             except Exception as e:
-                logger.error(f"Bayesian optimization failed: {e}, evaluating all combinations instead")
-                # Fall back: evaluate all remaining combinations
+                logger.error(f"Staged optimization failed: {e}; using a bounded deterministic fallback")
+                remaining_budget = max(1, self.n_initial + self.n_iterations - len(evaluated_points))
                 for point in self._all_combinations:
                     if point.label not in self._evaluated:
                         metrics = self._evaluate_point(
@@ -279,6 +298,9 @@ class BayesianOptimizer:
                         )
                         evaluated_points.append((point, metrics))
                         clear_embedding_cache()
+                        remaining_budget -= 1
+                        if remaining_budget == 0:
+                            break
 
         # Find best
         best_point = None

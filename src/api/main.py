@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import json
 import os
-import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -19,7 +19,7 @@ from fastapi import FastAPI, File, Form, Request, UploadFile, HTTPException, Que
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from loguru import logger
 
 from src.config import get_settings, resolve_path, get_chunking_config
@@ -56,6 +56,7 @@ from src.comparison import (
 )
 from src.export import ReportExporter, ExportConfig
 from src.pipeline import AutoPipeline, PipelineConfig, PipelineRun as PipelineRunType
+from src.runtime import JOBS
 
 # ── App Setup ────────────────────────────────────────────────
 
@@ -222,6 +223,45 @@ class ComparisonRequest(BaseModel):
     use_reranker_options: list[bool] = Field(default=[True])
     compute_ragas: bool = False
     strategy: str = Field(default="grid", pattern="^(grid|bayesian)$")
+    fetch_k_multipliers: list[int] = Field(default=[3])
+    reranker_top_n_values: list[int] = Field(default=[])
+    reranker_models: list[str] = Field(default=["bge-reranker-v2-m3"])
+    random_seed: int = 42
+    objective_weights: dict[str, float] = Field(default={
+        "retrieval": 0.35, "answer_quality": 0.35, "faithfulness": 0.20,
+        "latency": 0.05, "cost": 0.05,
+    })
+
+    @field_validator("chunk_sizes")
+    @classmethod
+    def validate_chunk_sizes(cls, values):
+        if not values or any(value < 64 or value > 8192 for value in values):
+            raise ValueError("chunk_sizes must contain values between 64 and 8192")
+        return sorted(set(values))
+
+    @field_validator("top_k_values", "reranker_top_n_values")
+    @classmethod
+    def validate_top_k_values(cls, values):
+        if any(value < 1 or value > 100 for value in values):
+            raise ValueError("retrieval counts must be between 1 and 100")
+        return sorted(set(values))
+
+    @field_validator("fetch_k_multipliers")
+    @classmethod
+    def validate_fetch_multipliers(cls, values):
+        if not values or any(value < 1 or value > 10 for value in values):
+            raise ValueError("fetch_k_multipliers must be between 1 and 10")
+        return sorted(set(values))
+
+    @field_validator("objective_weights")
+    @classmethod
+    def validate_objective_weights(cls, values):
+        allowed = {"retrieval", "answer_quality", "faithfulness", "latency", "cost"}
+        if set(values) - allowed or any(value < 0 for value in values.values()):
+            raise ValueError("objective_weights contains unsupported or negative values")
+        if sum(values.values()) <= 0:
+            raise ValueError("objective_weights must contain a positive weight")
+        return values
 
 
 class TestGenRequest(BaseModel):
@@ -252,6 +292,33 @@ class PipelineRunRequest(BaseModel):
 # ── Global pipeline ─────────────────────────────────────────
 
 _pipeline_instance = AutoPipeline()
+_job_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rag-worker")
+
+
+def _run_persistent_job(job_id: str, operation) -> None:
+    """Run one resource-heavy operation with durable status and cancellation."""
+    if JOBS.cancelled(job_id):
+        JOBS.update(job_id, status="cancelled", message="cancelled before start")
+        return
+    JOBS.update(job_id, status="running", progress=0.05, message="running")
+    try:
+        result = operation(job_id)
+        if JOBS.cancelled(job_id):
+            JOBS.update(job_id, status="cancelled", message="cancelled")
+        else:
+            JOBS.update(job_id, status="completed", progress=1.0, message="completed", result=result)
+    except Exception as exc:
+        if JOBS.cancelled(job_id):
+            JOBS.update(job_id, status="cancelled", message="cancelled", error="")
+            return
+        logger.exception("Job {} failed", job_id)
+        JOBS.update(job_id, status="failed", message="failed", error=str(exc))
+
+
+def _submit_persistent_job(kind: str, request: dict, operation) -> str:
+    job_id = JOBS.create(kind, request)
+    _job_executor.submit(_run_persistent_job, job_id, operation)
+    return job_id
 
 # All chunk sizes and top-k values used when running full optimization
 ALL_CHUNK_SIZES = [256, 512, 1024, 2048]
@@ -787,6 +854,7 @@ def _run_testgen_task(task_id: str, request: TestGenRequest):
             difficulty_distribution=request.difficulty_distribution,
         )
 
+        _testgen_tasks.setdefault(task_id, {"status": "running", "completed": 0, "questions": []})
         _testgen_tasks[task_id]["total"] = request.count
 
         llm = _get_llm()
@@ -804,6 +872,9 @@ def _run_testgen_task(task_id: str, request: TestGenRequest):
                     "category": q.category,
                     "difficulty": q.difficulty,
                     "question_type": q.question_type,
+                    "source_chunk_ids": [q.source_chunk_id] if q.source_chunk_id else [],
+                    "source_documents": [q.source_document] if q.source_document else [],
+                    "evidence_texts": [q.evidence_text] if q.evidence_text else [],
                 }
                 for q in questions
             ],
@@ -822,31 +893,28 @@ def _run_testgen_task(task_id: str, request: TestGenRequest):
 @app.post("/api/testset/generate")
 async def generate_test_set(request: TestGenRequest):
     """Start auto-generating test questions from document chunks."""
-    task_id = uuid.uuid4().hex[:8]
-    _testgen_tasks[task_id] = {
-        "status": "pending",
-        "completed": 0,
-        "total": request.count,
-        "questions": [],
-    }
+    def operation(job_id: str):
+        _run_testgen_task(job_id, request)
+        result = _testgen_tasks.get(job_id, {})
+        if result.get("status") == "failed":
+            raise RuntimeError(result.get("error", "test generation failed"))
+        return result
 
-    thread = threading.Thread(
-        target=_run_testgen_task,
-        args=(task_id, request),
-        daemon=True,
-    )
-    thread.start()
-
-    return {"task_id": task_id, "status": "started"}
+    job_id = _submit_persistent_job("test_generation", request.model_dump(), operation)
+    return {"task_id": job_id, "job_id": job_id, "status": "started"}
 
 
 @app.get("/api/testset/generate/{task_id}")
 async def get_testgen_status(task_id: str):
     """Get test generation task status and results."""
-    task = _testgen_tasks.get(task_id)
-    if task is None:
+    job = JOBS.get(task_id)
+    if job is None:
         raise HTTPException(404, f"Task not found: {task_id}")
-    return task
+    if job["status"] == "completed":
+        return job["result"]
+    return {"status": job["status"], "completed": 0,
+            "total": job["request"].get("count", 0), "questions": [],
+            "error": job["error"]}
 
 
 @app.post("/api/testset/generate/{task_id}/apply")
@@ -854,9 +922,10 @@ async def apply_generated_testset(task_id: str):
     """Merge generated questions into the existing test set."""
     from src.evaluation import TestSetManager, TestQuestion
 
-    task = _testgen_tasks.get(task_id)
-    if task is None:
+    job = JOBS.get(task_id)
+    if job is None:
         raise HTTPException(404, f"Task not found: {task_id}")
+    task = job["result"]
     if task["status"] != "completed":
         raise HTTPException(400, f"Task not completed (status: {task['status']})")
 
@@ -875,6 +944,9 @@ async def apply_generated_testset(task_id: str):
                 ground_truth=qdata["ground_truth"],
                 category=qdata.get("category", qdata.get("question_type", "")),
                 difficulty=qdata.get("difficulty", "medium"),
+                source_chunk_ids=qdata.get("source_chunk_ids", []),
+                source_documents=qdata.get("source_documents", []),
+                evidence_texts=qdata.get("evidence_texts", []),
             )
         )
 
@@ -917,29 +989,34 @@ async def run_evaluation(
     if not questions:
         raise HTTPException(400, "No test questions found. Upload a test set first.")
 
-    rag = _get_rag_pipeline()
-    llm = _get_llm()
+    def operation(job_id: str):
+        rag = _get_rag_pipeline()
+        llm = _get_llm()
+        eval_pipeline = EvaluationPipeline(rag, questions, llm)
+        report = eval_pipeline.run(
+            top_k, use_reranker, compute_ragas,
+            cancel_check=lambda: JOBS.cancelled(job_id),
+        )
+        report_path = resolve_path(
+            f"data/results/eval_{time.strftime('%Y%m%d_%H%M%S')}_{job_id[:8]}.json"
+        )
+        eval_pipeline.save_report(report, report_path)
+        return {
+            "total_questions": report.total_questions,
+            "answered_questions": report.answered_questions,
+            "metrics_summary": report.metrics_summary,
+            "system_metrics": report.system_metrics,
+            "ragas_scores": report.ragas_scores if compute_ragas else {},
+            "elapsed_seconds": report.elapsed_seconds,
+            "report_path": str(report_path),
+        }
 
-    eval_pipeline = EvaluationPipeline(rag, questions, llm)
-    report = eval_pipeline.run(
-        top_k=top_k,
-        use_reranker=use_reranker,
-        compute_ragas=compute_ragas,
+    job_id = _submit_persistent_job(
+        "evaluation",
+        {"top_k": top_k, "use_reranker": use_reranker, "compute_ragas": compute_ragas},
+        operation,
     )
-
-    report_path = resolve_path(
-        f"data/results/eval_{time.strftime('%Y%m%d_%H%M%S')}.json"
-    )
-    eval_pipeline.save_report(report, report_path)
-
-    return {
-        "total_questions": report.total_questions,
-        "answered_questions": report.answered_questions,
-        "metrics_summary": report.metrics_summary,
-        "ragas_scores": report.ragas_scores if compute_ragas else {},
-        "elapsed_seconds": report.elapsed_seconds,
-        "report_path": str(report_path),
-    }
+    return JSONResponse({"status": "queued", "job_id": job_id}, status_code=202)
 
 
 # ── Benchmark ────────────────────────────────────────────────
@@ -957,35 +1034,26 @@ async def run_benchmark(
     if not questions:
         raise HTTPException(400, "No test questions found. Upload a test set first.")
 
-    runner = BenchmarkRunner(questions)
+    payload = request.model_dump()
 
-    reports = runner.run_full_benchmark(
-        embedding_models=request.embedding_models,
-        chunk_sizes=request.chunk_sizes,
-        with_reranker=request.with_reranker,
-        compute_ragas=request.compute_ragas,
-    )
+    def operation(job_id: str):
+        runner = BenchmarkRunner(questions)
+        reports = runner.run_full_benchmark(
+            embedding_models=request.embedding_models,
+            chunk_sizes=request.chunk_sizes,
+            with_reranker=request.with_reranker,
+            compute_ragas=request.compute_ragas,
+        )
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        saved_paths = {}
+        for key, report in reports.items():
+            path = resolve_path(f"data/results/benchmark_{key}_{timestamp}.json")
+            save_benchmark_report(report, path)
+            saved_paths[key] = str(path)
+        return {"benchmarks": list(reports), "best_configs": {k: v.best_config for k, v in reports.items()}, "report_paths": saved_paths}
 
-    timestamp = time.strftime("%Y%m%d_%H%M%S")
-    saved_paths: dict[str, str] = {}
-
-    for key, report in reports.items():
-        path = resolve_path(f"data/results/benchmark_{key}_{timestamp}.json")
-        save_benchmark_report(report, path)
-        saved_paths[key] = str(path)
-
-    return {
-        "status": "completed",
-        "benchmarks": list(reports.keys()),
-        "best_configs": {
-            key: report.best_config for key, report in reports.items()
-        },
-        "comparisons": {
-            key: report.comparison.get("ranking", [])[:3]
-            for key, report in reports.items()
-        },
-        "report_paths": saved_paths,
-    }
+    job_id = _submit_persistent_job("benchmark", payload, operation)
+    return JSONResponse({"status": "queued", "job_id": job_id}, status_code=202)
 
 
 # ── Comparison ────────────────────────────────────────────────
@@ -1000,20 +1068,6 @@ async def run_comparison(request: ComparisonRequest):
     if not questions:
         raise HTTPException(400, "No test questions found. Upload a test set first.")
 
-    total = (
-        len(request.embedding_models)
-        * len(request.chunk_sizes)
-        * len(request.top_k_values)
-        * len(request.use_reranker_options)
-    )
-
-    if total > 72:
-        raise HTTPException(
-            400,
-            f"Too many experiments ({total}). Max 72 allowed to prevent timeouts. "
-            "Reduce the number of options.",
-        )
-
     config = ComparisonConfig(
         embedding_models=request.embedding_models,
         chunk_sizes=request.chunk_sizes,
@@ -1022,42 +1076,76 @@ async def run_comparison(request: ComparisonRequest):
         test_questions=questions,
         compute_ragas=request.compute_ragas,
         strategy=request.strategy,
+        fetch_k_multipliers=request.fetch_k_multipliers,
+        reranker_top_n_values=request.reranker_top_n_values,
+        reranker_models=request.reranker_models,
+        random_seed=request.random_seed,
+        objective_weights=request.objective_weights,
     )
 
-    logger.info(f"Starting comparison: {config.total_experiments} experiments")
+    if config.total_experiments > 72 and config.strategy == "grid":
+        raise HTTPException(
+            400,
+            f"Too many experiments ({config.total_experiments}). Max 72 for grid search. "
+            "Reduce the options or use the staged search strategy.",
+        )
 
-    runner = ComparisonRunner()
-    report = runner.run(config)
+    logger.info(f"Queueing comparison: {config.total_experiments} experiments")
 
-    timestamp = time.strftime("%Y%m%d_%H%M%S")
-    report_path = resolve_path(f"data/results/comparison_{timestamp}.json")
-    save_comparison_report(report, report_path)
-
-    return {
-        "overall_best": report.overall_best,
-        "best_by_metric": report.best_by_metric,
-        "total_experiments": report.total_experiments,
-        "total_time_s": report.total_time_s,
-        "generated_at": report.generated_at,
-        "cells": [
-            {
-                "label": c.label,
-                "embedding_model": c.embedding_model,
-                "chunk_size": c.chunk_size,
-                "top_k": c.top_k,
-                "use_reranker": c.use_reranker,
-                "metrics": c.metrics,
-                "index_count": c.index_count,
-                "indexing_time_s": c.indexing_time_s,
-                "total_time_s": c.total_time_s,
+    def operation(job_id: str):
+        runner = ComparisonRunner(
+            progress_callback=lambda done, total, message: JOBS.update(
+                job_id, progress=done / max(1, total), message=message
+            ),
+            cancel_check=lambda: JOBS.cancelled(job_id),
+        )
+        report = runner.run(config)
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        report_path = resolve_path(f"data/results/comparison_{timestamp}_{job_id[:8]}.json")
+        save_comparison_report(report, report_path)
+        return {
+            "overall_best": report.overall_best,
+            "best_by_metric": report.best_by_metric,
+            "pareto_frontier": report.pareto_frontier,
+            "total_experiments": report.total_experiments,
+            "total_time_s": report.total_time_s,
+            "generated_at": report.generated_at,
+            "cells": [{
+                "label": c.label, "embedding_model": c.embedding_model,
+                "chunk_size": c.chunk_size, "top_k": c.top_k,
+                "use_reranker": c.use_reranker, "metrics": c.metrics,
+                "system_metrics": c.system_metrics,
+                "recommendation_score": c.recommendation_score,
                 "error": c.error,
-                "answered_questions": c.answered_questions,
-                "total_questions": c.total_questions,
-            }
-            for c in report.cells
-        ],
-        "report_path": str(report_path),
-    }
+            } for c in report.cells],
+            "report_path": str(report_path),
+        }
+
+    job_id = _submit_persistent_job("comparison", request.model_dump(), operation)
+    return JSONResponse({"status": "queued", "job_id": job_id}, status_code=202)
+
+
+@app.get("/api/jobs")
+async def list_jobs(limit: int = Query(50, ge=1, le=200)):
+    return {"jobs": JOBS.list(limit)}
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    return job
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    if job["status"] not in JOBS.TERMINAL:
+        JOBS.update(job_id, cancel_requested=1, message="cancellation requested")
+    return JOBS.get(job_id)
 
 
 # ── SSE Progress ────────────────────────────────────────────
@@ -1309,17 +1397,36 @@ async def start_pipeline(request: PipelineRunRequest):
         f"testgen={request.testgen_count}, strategy={config.strategy}"
     )
 
-    # Run in background thread with the isolated upload directory
-    thread = threading.Thread(
-        target=_pipeline_instance.run,
-        args=(config,),
-        kwargs={"documents_dir_override": str(upload_dir)},
-        daemon=True,
+    def operation(job_id: str):
+        run = _pipeline_instance.run(
+            config,
+            documents_dir_override=str(upload_dir),
+            cancel_check=lambda: JOBS.cancelled(job_id),
+            progress_callback=lambda progress, message: JOBS.update(
+                job_id, progress=progress, message=message
+            ),
+        )
+        steps = [{
+            "name": step.name, "status": step.status, "message": step.message,
+            "elapsed_seconds": step.elapsed_seconds, "result": step.result,
+        } for step in run.steps]
+        if run.status == "failed":
+            raise RuntimeError(next((s.message for s in run.steps if s.status == "failed"), "pipeline failed"))
+        return {
+            "run_id": run.run_id, "status": run.status,
+            "current_step": run.current_step, "total_time_s": run.total_time_s,
+            "best_config": run.best_config, "steps": steps,
+        }
+
+    job_id = _submit_persistent_job(
+        "pipeline",
+        {"upload_session_id": request.upload_session_id, "config": config.__dict__},
+        operation,
     )
-    thread.start()
 
     return {
         "status": "started",
+        "job_id": job_id,
         "session_id": request.upload_session_id,
         "total_combinations": total_combos,
         "models": config.embedding_models,
@@ -1329,6 +1436,17 @@ async def start_pipeline(request: PipelineRunRequest):
 @app.get("/api/pipeline/status")
 async def get_pipeline_status():
     """Get the current pipeline run status (most recent)."""
+    jobs = [job for job in JOBS.list(50) if job["kind"] == "pipeline"]
+    if jobs:
+        job = jobs[0]
+        if job["status"] == "completed":
+            return job["result"]
+        if job["status"] in {"queued", "running"}:
+            return {"run_id": job["id"], "status": job["status"], "current_step": 0,
+                    "total_time_s": 0, "best_config": {}, "steps": []}
+        return {"run_id": job["id"], "status": job["status"], "message": job["error"],
+                "current_step": 0, "total_time_s": 0, "best_config": {}, "steps": []}
+
     latest = _pipeline_instance.latest_run
 
     if latest is None:

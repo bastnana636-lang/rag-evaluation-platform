@@ -27,6 +27,7 @@ from src.testgen import TestGenEngine, TestGenConfig
 from src.evaluation import TestQuestion, TestSetManager
 from src.comparison import ComparisonRunner, ComparisonConfig, save_comparison_report
 from src.generation import DeepSeekClient
+from src.experiment import run_single_experiment
 
 
 # ── Data Models ──────────────────────────────────────────────
@@ -46,6 +47,7 @@ class PipelineConfig:
     testgen_count: int = 20
     compute_ragas: bool = False
     strategy: str = "grid"
+    random_seed: int = 42
 
 
 @dataclass
@@ -109,6 +111,8 @@ class AutoPipeline:
         self,
         config: PipelineConfig,
         documents_dir_override: str | None = None,
+        cancel_check=None,
+        progress_callback=None,
     ) -> PipelineRun:
         """Execute the full optimization pipeline.
 
@@ -143,12 +147,21 @@ class AutoPipeline:
 
         t_start = time.time()
 
+        def checkpoint(progress: float, message: str) -> None:
+            if cancel_check and cancel_check():
+                raise RuntimeError("pipeline cancelled")
+            if progress_callback:
+                progress_callback(progress, message)
+
         try:
+            checkpoint(0.05, "parsing documents")
             # ── Step 1: Ingest documents ────────────────────
             self._update_step(
                 run, 0, "running",
                 f"正在解析 {work_dir_path.name} 中的文档…"
             )
+
+            checkpoint(0.20, "generating test set")
             t_step = time.time()
 
             if not work_dir_path.exists() or not list(work_dir_path.iterdir()):
@@ -176,6 +189,8 @@ class AutoPipeline:
                 result={"documents": doc_count, "chunks": chunk_count},
             )
 
+            checkpoint(0.35, "searching configurations")
+
             # ── Step 2: Generate test set ───────────────────
             self._update_step(run, 1, "running", "正在自动生成测试问题…")
             t_step = time.time()
@@ -200,10 +215,15 @@ class AutoPipeline:
                         ground_truth=q.ground_truth,
                         category=q.category,
                         difficulty=q.difficulty,
+                        source_chunk_ids=[q.source_chunk_id] if q.source_chunk_id else [],
+                        source_documents=[q.source_document] if q.source_document else [],
+                        evidence_texts=[q.evidence_text] if q.evidence_text else [],
+                        split="validation",
                     )
                 )
 
             # Save to isolated testset file (NOT merged into questions.json)
+            split_summary = TestSetManager.assign_splits(test_questions, config.random_seed)
             isolated_testset_path = resolve_path(
                 f"data/testset/pipeline_{run_id}.json"
             )
@@ -216,6 +236,7 @@ class AutoPipeline:
                 result={
                     "generated": len(questions),
                     "testset_path": str(isolated_testset_path),
+                    "evaluation_protocol": split_summary,
                 },
             )
 
@@ -228,19 +249,53 @@ class AutoPipeline:
             )
             t_step = time.time()
 
+            development_questions = [q for q in test_questions if q.split in {"development", "cross_validation"}]
+            tuning_questions = development_questions or [q for q in test_questions if q.split != "holdout"]
             comparison_config = ComparisonConfig(
                 embedding_models=config.embedding_models,
                 chunk_sizes=config.chunk_sizes,
                 top_k_values=config.top_k_values,
                 use_reranker_options=[True, False],
-                test_questions=test_questions,
+                test_questions=tuning_questions,
                 compute_ragas=config.compute_ragas,
                 strategy=config.strategy,
+                random_seed=config.random_seed,
             )
 
             # Use the isolated work directory, NOT the global agent_docs
-            runner = ComparisonRunner(documents_dir=work_dir)
+            runner = ComparisonRunner(
+                documents_dir=work_dir,
+                progress_callback=(
+                    lambda done, total, message: checkpoint(
+                        0.35 + 0.55 * done / max(1, total), message
+                    )
+                ),
+                cancel_check=cancel_check,
+            )
             report = runner.run(comparison_config)
+
+            # Confirm the selected configuration on data not used by the search.
+            validation_metrics = {}
+            holdout_metrics = {}
+            best_cell = next((cell for cell in report.cells if cell.label == report.overall_best), None)
+            if best_cell:
+                validation_questions = [q for q in test_questions if q.split == "validation"]
+                holdout_questions = [q for q in test_questions if q.split == "holdout"]
+                verification_cache = {}
+                if validation_questions:
+                    validation = run_single_experiment(
+                        best_cell.embedding_model, best_cell.chunk_size, best_cell.top_k,
+                        best_cell.use_reranker, validation_questions, work_dir, verification_cache,
+                        random_seed=config.random_seed,
+                    )
+                    validation_metrics = validation.metrics
+                if holdout_questions:
+                    holdout = run_single_experiment(
+                        best_cell.embedding_model, best_cell.chunk_size, best_cell.top_k,
+                        best_cell.use_reranker, holdout_questions, work_dir, verification_cache,
+                        random_seed=config.random_seed,
+                    )
+                    holdout_metrics = holdout.metrics
 
             # Save comparison report
             timestamp = time.strftime("%Y%m%d_%H%M%S")
@@ -262,6 +317,7 @@ class AutoPipeline:
 
             # ── Step 4: Recommend best config ───────────────
             self._update_step(run, 3, "running", "正在分析最优配置…")
+            checkpoint(0.92, "validating best configuration")
             t_step = time.time()
 
             run.best_config = {
@@ -272,6 +328,9 @@ class AutoPipeline:
                 "documents_used": doc_count,
                 "chunks_used": chunk_count,
                 "questions_generated": len(questions),
+                "evaluation_protocol": split_summary,
+                "validation_metrics": validation_metrics,
+                "holdout_metrics": holdout_metrics,
                 "report_path": str(report_path),
             }
 

@@ -181,7 +181,7 @@ class FAISSVectorStore:
     ) -> list[SearchHit]:
         """Search for nearest neighbors by cosine similarity."""
         config = get_retrieval_config()
-        top_k = min(top_k, config["max_top_k"])
+        top_k = min(top_k, config["max_fetch_k"])
 
         t0 = time.time()
         query_vector = query_vector.reshape(1, -1).astype(np.float32)
@@ -502,6 +502,8 @@ class RetrievalPipeline:
         query: str,
         top_k: int | None = None,
         use_reranker: bool = True,
+        fetch_k: int | None = None,
+        reranker_top_n: int | None = None,
     ) -> SearchResult:
         """Search and optionally rerank."""
         if top_k is None:
@@ -509,13 +511,15 @@ class RetrievalPipeline:
             top_k = config["top_k"]
 
         # Initial retrieval
-        fetch_k = top_k * 3 if use_reranker and self.reranker else top_k
+        fetch_k = fetch_k or (top_k * 3 if use_reranker and self.reranker else top_k)
+        fetch_k = max(top_k, fetch_k)
         result = self.store.search_by_text(query, self.embedding, fetch_k)
 
         # Rerank if enabled
         if use_reranker and self.reranker and result.hits:
-            result.hits = self.reranker.rerank(query, result.hits, top_n=top_k)
-            result.top_k = top_k
+            output_k = reranker_top_n or top_k
+            result.hits = self.reranker.rerank(query, result.hits, top_n=output_k)
+            result.top_k = output_k
             result.reranked = True
 
         return result

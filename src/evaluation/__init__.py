@@ -8,8 +8,11 @@ and result aggregation.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
+import hashlib
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -17,7 +20,7 @@ from typing import Any, Optional
 import numpy as np
 from loguru import logger
 
-from src.config import get_evaluation_config, resolve_path
+from src.config import get_evaluation_config, get_llm_config, resolve_path
 from src.generation import GenerationResult
 
 
@@ -32,6 +35,10 @@ class TestQuestion:
     question: str
     ground_truth: str
     source_documents: list[str] = field(default_factory=list)
+    source_chunk_ids: list[str] = field(default_factory=list)
+    evidence_texts: list[str] = field(default_factory=list)
+    acceptable_answers: list[str] = field(default_factory=list)
+    split: str = "test"
     category: str = ""
     difficulty: str = "medium"
     metadata: dict = field(default_factory=dict)
@@ -46,6 +53,7 @@ class QuestionResult:
     context_chunks: list[str]
     metrics: dict[str, float]
     elapsed_seconds: float = 0.0
+    token_usage: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -59,6 +67,7 @@ class EvaluationReport:
     ragas_scores: dict[str, float] = field(default_factory=dict)
     experiment_config: dict = field(default_factory=dict)
     elapsed_seconds: float = 0.0
+    system_metrics: dict[str, float] = field(default_factory=dict)
 
 
 # ── Metrics ──────────────────────────────────────────────────
@@ -69,83 +78,77 @@ class BaseMetrics:
 
     @staticmethod
     def exact_match(prediction: str, ground_truth: str) -> float:
-        """1.0 if answer contains the ground truth, else 0.0."""
-        pred_clean = prediction.strip().lower()
-        gt_clean = ground_truth.strip().lower()
-        if gt_clean in pred_clean or pred_clean == gt_clean:
-            return 1.0
-        # Also check for key phrases
-        gt_phrases = [p.strip() for p in re.split(r'[，,。；;、\n]', ground_truth) if len(p.strip()) > 5]
-        if gt_phrases:
-            matches = sum(1 for p in gt_phrases if p.lower() in pred_clean)
-            return matches / len(gt_phrases)
-        return 0.0
+        """Strict normalized exact match."""
+        return float(_tokenize(prediction) == _tokenize(ground_truth))
+
+    @staticmethod
+    def answer_coverage(prediction: str, ground_truth: str) -> float:
+        """Fraction of reference information tokens present in the answer."""
+        pred_tokens = set(_meaningful_tokens(prediction))
+        gt_tokens = set(_meaningful_tokens(ground_truth))
+        return len(pred_tokens & gt_tokens) / len(gt_tokens) if gt_tokens else 0.0
 
     @staticmethod
     def f1_score(prediction: str, ground_truth: str) -> float:
         """Token-level F1 score."""
-        pred_tokens = set(_tokenize(prediction))
-        gt_tokens = set(_tokenize(ground_truth))
+        pred_tokens = Counter(_tokenize(prediction))
+        gt_tokens = Counter(_tokenize(ground_truth))
 
         if not pred_tokens or not gt_tokens:
             return 0.0
 
-        tp = len(pred_tokens & gt_tokens)
-        precision = tp / len(pred_tokens) if pred_tokens else 0.0
-        recall = tp / len(gt_tokens) if gt_tokens else 0.0
+        tp = sum((pred_tokens & gt_tokens).values())
+        precision = tp / sum(pred_tokens.values()) if pred_tokens else 0.0
+        recall = tp / sum(gt_tokens.values()) if gt_tokens else 0.0
 
         if precision + recall == 0:
             return 0.0
         return 2 * precision * recall / (precision + recall)
 
     @staticmethod
-    def recall_at_k(
-        retrieved_chunks: list[str],
-        ground_truth: str,
-        k: int = 5,
-    ) -> float:
-        """Fraction of ground-truth-relevant chunks in top-k."""
-        gt_tokens = set(_tokenize(ground_truth))
-        if not gt_tokens:
-            return 0.0
-        relevant = 0
-        for chunk in retrieved_chunks[:k]:
-            chunk_tokens = set(_tokenize(chunk))
-            if gt_tokens & chunk_tokens:
-                relevant += 1
-        return min(relevant / k, 1.0)
+    def relevance_flags(hits, question: TestQuestion, k: int) -> list[bool]:
+        """Judge retrieval against explicit provenance, with an evidence fallback."""
+        expected_ids = set(question.source_chunk_ids)
+        expected_docs = set(question.source_documents)
+        evidence = question.evidence_texts or [question.ground_truth]
+        flags: list[bool] = []
+        for hit in hits[:k]:
+            if expected_ids and hit.chunk_id in expected_ids:
+                flags.append(True)
+                continue
+            source = hit.metadata.get("source", "")
+            if expected_docs and source not in expected_docs:
+                flags.append(False)
+                continue
+            hit_tokens = set(_tokenize(hit.text))
+            best_overlap = 0.0
+            for text in evidence:
+                tokens = set(_meaningful_tokens(text))
+                if tokens:
+                    best_overlap = max(best_overlap, len(hit_tokens & tokens) / len(tokens))
+            flags.append(best_overlap >= 0.5)
+        return flags
 
     @staticmethod
-    def mrr(hits_ranked: list[str], ground_truth_text: str) -> float:
-        """Mean Reciprocal Rank — 1 / rank of first relevant hit."""
-        gt = ground_truth_text.strip().lower()
-        for i, hit_text in enumerate(hits_ranked, 1):
-            if gt in hit_text.lower() or any(
-                key in hit_text.lower()
-                for key in gt.split()[:3]
-            ):
+    def recall_at_k(flags: list[bool], relevant_total: int) -> float:
+        return min(1.0, sum(flags) / max(1, relevant_total))
+
+    @staticmethod
+    def mrr(flags: list[bool]) -> float:
+        for i, relevant in enumerate(flags, 1):
+            if relevant:
                 return 1.0 / i
         return 0.0
 
     @staticmethod
-    def hit_at_k(
-        retrieved_chunks: list[str],
-        ground_truth: str,
-        k: int = 5,
-    ) -> float:
-        """Binary metric: 1.0 if ANY relevant chunk in top-k, else 0.0.
+    def hit_at_k(flags: list[bool]) -> float:
+        return float(any(flags))
 
-        Unlike recall_at_k which measures the fraction of relevant chunks,
-        hit_at_k only checks whether at least one relevant chunk exists.
-        """
-        gt_tokens = set(_tokenize(ground_truth))
-        if not gt_tokens:
-            return 0.0
-        for chunk in retrieved_chunks[:k]:
-            chunk_tokens = set(_tokenize(chunk))
-            if gt_tokens & chunk_tokens:
-                return 1.0
-        return 0.0
+    @staticmethod
+    def ndcg_at_k(flags: list[bool], relevant_total: int) -> float:
+        dcg = sum(1.0 / math.log2(i + 2) for i, value in enumerate(flags) if value)
+        ideal = sum(1.0 / math.log2(i + 2) for i in range(min(relevant_total, len(flags))))
+        return dcg / ideal if ideal else 0.0
 
 
 def _tokenize(text: str) -> list[str]:
@@ -153,6 +156,11 @@ def _tokenize(text: str) -> list[str]:
     # Split on whitespace and punctuation, keep alphanumeric
     tokens = re.findall(r'[一-鿿]|[a-zA-Z0-9_]+', text.lower())
     return tokens
+
+
+def _meaningful_tokens(text: str) -> list[str]:
+    stop = set("的是了和与或在将为对中可由及其这一个")
+    return [token for token in _tokenize(text) if len(token) > 1 or token not in stop]
 
 
 # ── RAGAS Integration ────────────────────────────────────────
@@ -371,6 +379,10 @@ class TestSetManager:
                     question=item["question"],
                     ground_truth=item.get("ground_truth", item.get("answer", "")),
                     source_documents=item.get("source_documents", []),
+                    source_chunk_ids=item.get("source_chunk_ids", []),
+                    evidence_texts=item.get("evidence_texts", []),
+                    acceptable_answers=item.get("acceptable_answers", []),
+                    split=item.get("split", "test"),
                     category=item.get("category", ""),
                     difficulty=item.get("difficulty", "medium"),
                     metadata=item.get("metadata", {}),
@@ -387,7 +399,7 @@ class TestSetManager:
         file_path.parent.mkdir(parents=True, exist_ok=True)
 
         data = {
-            "version": "1.0",
+            "version": "2.0",
             "count": len(questions),
             "questions": [
                 {
@@ -395,6 +407,10 @@ class TestSetManager:
                     "question": q.question,
                     "ground_truth": q.ground_truth,
                     "source_documents": q.source_documents,
+                    "source_chunk_ids": q.source_chunk_ids,
+                    "evidence_texts": q.evidence_texts,
+                    "acceptable_answers": q.acceptable_answers,
+                    "split": q.split,
                     "category": q.category,
                     "difficulty": q.difficulty,
                     "metadata": q.metadata,
@@ -407,6 +423,38 @@ class TestSetManager:
             json.dump(data, f, ensure_ascii=False, indent=2)
 
         logger.info(f"Saved {len(questions)} questions to {file_path}")
+
+    @staticmethod
+    def assign_splits(questions: list[TestQuestion], seed: int = 42) -> dict[str, int]:
+        """Choose a statistically safer protocol based on available sample size."""
+        count = len(questions)
+        if count < 30:
+            for question in questions:
+                question.split = "cross_validation"
+            return {"cross_validation": count}
+
+        ratios = (
+            {"development": 0.7, "validation": 0.3}
+            if count < 100 else
+            {"development": 0.6, "validation": 0.2, "holdout": 0.2}
+        )
+        buckets: dict[tuple[str, str, str], list[TestQuestion]] = {}
+        for question in questions:
+            document = question.source_documents[0] if question.source_documents else "unknown"
+            buckets.setdefault((document, question.category, question.difficulty), []).append(question)
+
+        split_names = list(ratios)
+        thresholds = []
+        cumulative = 0.0
+        for name in split_names:
+            cumulative += ratios[name]
+            thresholds.append(cumulative)
+        for bucket in buckets.values():
+            bucket.sort(key=lambda q: hashlib.sha256(f"{seed}:{q.id}".encode()).hexdigest())
+            for index, question in enumerate(bucket):
+                position = (index + 0.5) / len(bucket)
+                question.split = next(name for name, threshold in zip(split_names, thresholds) if position <= threshold)
+        return {name: sum(q.split == name for q in questions) for name in split_names}
 
 
 # ── Evaluation Pipeline ───────────────────────────────────────
@@ -438,6 +486,9 @@ class EvaluationPipeline:
         top_k: int = 5,
         use_reranker: bool = True,
         compute_ragas: bool = False,
+        fetch_k: int | None = None,
+        reranker_top_n: int | None = None,
+        cancel_check=None,
     ) -> EvaluationReport:
         """
         Run evaluation on all test questions.
@@ -459,6 +510,8 @@ class EvaluationPipeline:
         )
 
         for i, q in enumerate(self.questions):
+            if cancel_check and cancel_check():
+                raise RuntimeError("evaluation cancelled")
             q_t0 = time.time()
 
             try:
@@ -466,27 +519,27 @@ class EvaluationPipeline:
                     q.question,
                     top_k=top_k,
                     use_reranker=use_reranker,
+                    fetch_k=fetch_k,
+                    reranker_top_n=reranker_top_n,
                 )
 
                 # Compute basic metrics
+                hits = gen_result.retrieved_hits or gen_result.source_hits
+                ks = sorted({k for k in (1, 3, 5, 10, top_k) if k <= top_k})
+                relevant_total = max(1, len(q.source_chunk_ids) or len(q.evidence_texts) or 1)
+                references = [q.ground_truth, *q.acceptable_answers]
                 scores: dict[str, float] = {
-                    "exact_match": self.metrics.exact_match(
-                        gen_result.answer, q.ground_truth
-                    ),
-                    "f1_score": self.metrics.f1_score(
-                        gen_result.answer, q.ground_truth
-                    ),
-                    "recall_at_5": self.metrics.recall_at_k(
-                        gen_result.context_chunks, q.ground_truth, k=5
-                    ),
-                    "hit_at_5": self.metrics.hit_at_k(
-                        gen_result.context_chunks, q.ground_truth, k=5
-                    ),
-                    "mrr": self.metrics.mrr(
-                        [h.text for h in gen_result.source_hits],
-                        q.ground_truth,
-                    ),
+                    "exact_match": max(self.metrics.exact_match(gen_result.answer, ref) for ref in references),
+                    "f1_score": max(self.metrics.f1_score(gen_result.answer, ref) for ref in references),
+                    "answer_coverage": max(self.metrics.answer_coverage(gen_result.answer, ref) for ref in references),
                 }
+                full_flags = self.metrics.relevance_flags(hits, q, max(ks))
+                for k in ks:
+                    flags = full_flags[:k]
+                    scores[f"recall_at_{k}"] = self.metrics.recall_at_k(flags, relevant_total)
+                    scores[f"hit_at_{k}"] = self.metrics.hit_at_k(flags)
+                    scores[f"ndcg_at_{k}"] = self.metrics.ndcg_at_k(flags, relevant_total)
+                scores["mrr"] = self.metrics.mrr(full_flags)
 
                 # RAGAS metrics
                 if compute_ragas and self.ragas:
@@ -506,6 +559,7 @@ class EvaluationPipeline:
                     context_chunks=gen_result.context_chunks,
                     metrics=scores,
                     elapsed_seconds=elapsed,
+                    token_usage=gen_result.token_usage,
                 )
                 all_results.append(result)
 
@@ -559,6 +613,8 @@ class EvaluationPipeline:
                 "min": float(np.min(arr)),
                 "max": float(np.max(arr)),
                 "median": float(np.median(arr)),
+                "ci95_low": max(0.0, float(np.mean(arr) - 1.96 * np.std(arr, ddof=1) / np.sqrt(len(arr)))) if len(arr) > 1 else float(arr[0]),
+                "ci95_high": min(1.0, float(np.mean(arr) + 1.96 * np.std(arr, ddof=1) / np.sqrt(len(arr)))) if len(arr) > 1 else float(arr[0]),
             }
 
         # Collect RAGAS scores
@@ -567,6 +623,15 @@ class EvaluationPipeline:
             if metric_name in summary:
                 ragas_scores[metric_name] = summary[metric_name]["mean"]
 
+        latencies = [r.elapsed_seconds for r in answered]
+        total_tokens = sum(int(r.token_usage.get("total_tokens", 0) or 0) for r in answered)
+        prompt_tokens = sum(int(r.token_usage.get("prompt_tokens", 0) or 0) for r in answered)
+        completion_tokens = sum(int(r.token_usage.get("completion_tokens", 0) or 0) for r in answered)
+        llm_config = get_llm_config()
+        estimated_cost = (
+            prompt_tokens * llm_config["input_cost_per_million"]
+            + completion_tokens * llm_config["output_cost_per_million"]
+        ) / 1_000_000
         return EvaluationReport(
             total_questions=len(results),
             answered_questions=len(answered),
@@ -574,6 +639,14 @@ class EvaluationPipeline:
             per_question_results=results,
             ragas_scores=ragas_scores,
             elapsed_seconds=total_elapsed,
+            system_metrics={
+                "latency_mean_s": float(np.mean(latencies)) if latencies else 0.0,
+                "latency_p95_s": float(np.percentile(latencies, 95)) if latencies else 0.0,
+                "questions_per_second": len(answered) / total_elapsed if total_elapsed else 0.0,
+                "total_tokens": float(total_tokens),
+                "estimated_cost": float(estimated_cost),
+                "error_rate": 1.0 - len(answered) / max(1, len(results)),
+            },
         )
 
     def save_report(
@@ -591,6 +664,7 @@ class EvaluationPipeline:
             "metrics_summary": report.metrics_summary,
             "ragas_scores": report.ragas_scores,
             "elapsed_seconds": report.elapsed_seconds,
+            "system_metrics": report.system_metrics,
             "experiment_config": report.experiment_config,
             "per_question_results": [
                 {
@@ -601,6 +675,7 @@ class EvaluationPipeline:
                     "context_chunks": r.context_chunks,
                     "metrics": r.metrics,
                     "elapsed_seconds": r.elapsed_seconds,
+                    "token_usage": r.token_usage,
                 }
                 for r in report.per_question_results
             ],

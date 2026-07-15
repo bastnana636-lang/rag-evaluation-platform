@@ -36,15 +36,27 @@ class ComparisonConfig:
     test_questions: list[TestQuestion]
     compute_ragas: bool = False
     strategy: str = "grid"
+    objective_weights: dict[str, float] = field(default_factory=lambda: {
+        "retrieval": 0.35,
+        "answer_quality": 0.35,
+        "faithfulness": 0.20,
+        "latency": 0.05,
+        "cost": 0.05,
+    })
+    fetch_k_multipliers: list[int] = field(default_factory=lambda: [3])
+    reranker_top_n_values: list[int] = field(default_factory=list)
+    reranker_models: list[str] = field(default_factory=lambda: ["bge-reranker-v2-m3"])
+    random_seed: int = 42
 
     @property
     def total_experiments(self) -> int:
-        return (
-            len(self.embedding_models)
-            * len(self.chunk_sizes)
-            * len(self.top_k_values)
-            * len(self.use_reranker_options)
-        )
+        base = len(self.embedding_models) * len(self.chunk_sizes) * len(self.top_k_values)
+        rerank_variants = 0
+        if False in self.use_reranker_options:
+            rerank_variants += 1
+        if True in self.use_reranker_options:
+            rerank_variants += len(self.fetch_k_multipliers) * len(self.reranker_models) * max(1, len(self.reranker_top_n_values))
+        return base * rerank_variants
 
 
 @dataclass
@@ -63,6 +75,10 @@ class ComparisonCell:
     error: str = ""
     answered_questions: int = 0
     total_questions: int = 0
+    system_metrics: dict[str, float] = field(default_factory=dict)
+    recommendation_score: float = 0.0
+    manifest: dict = field(default_factory=dict)
+    stability_score: float = 0.0
 
 
 @dataclass
@@ -76,6 +92,7 @@ class ComparisonReport:
     generated_at: str = ""
     total_experiments: int = 0
     total_time_s: float = 0.0
+    pareto_frontier: list[str] = field(default_factory=list)
 
 
 # ── Comparison Runner ────────────────────────────────────────
@@ -88,6 +105,8 @@ class ComparisonRunner:
         self,
         documents_dir: str | None = None,
         llm_api_key: str | None = None,
+        progress_callback=None,
+        cancel_check=None,
     ):
         from src.config import get_settings
 
@@ -97,6 +116,8 @@ class ComparisonRunner:
         )
         self._llm_api_key = llm_api_key
         self._ingestion_cache: dict[str, list] = {}
+        self._progress_callback = progress_callback
+        self._cancel_check = cancel_check
 
     def run(self, config: ComparisonConfig) -> ComparisonReport:
         """Execute all experiments in the comparison grid.
@@ -126,27 +147,49 @@ class ComparisonRunner:
             for chunk_size in config.chunk_sizes:
                 for top_k in config.top_k_values:
                     for use_reranker in config.use_reranker_options:
-                        completed += 1
-                        logger.info(
-                            f"[{completed}/{total}] "
-                            f"{model_name} | chunk={chunk_size} | "
-                            f"topk={top_k} | reranker={use_reranker}"
+                        multipliers = config.fetch_k_multipliers if use_reranker else [1]
+                        models = config.reranker_models if use_reranker else [""]
+                        top_ns = (
+                            (config.reranker_top_n_values or [top_k])
+                            if use_reranker else [top_k]
                         )
-
-                        outcome = run_single_experiment(
-                            model_name=model_name,
-                            chunk_size=chunk_size,
-                            top_k=top_k,
-                            use_reranker=use_reranker,
-                            test_questions=config.test_questions,
-                            documents_dir=self.documents_dir,
-                            ingestion_cache=self._ingestion_cache,
-                            compute_ragas=config.compute_ragas,
-                        )
-                        cells.append(self._outcome_to_cell(outcome))
-
-                        # Free GPU VRAM between experiments
-                        clear_embedding_cache()
+                        for multiplier in multipliers:
+                            for reranker_model in models:
+                                for reranker_top_n in top_ns:
+                                    if self._cancel_check and self._cancel_check():
+                                        raise RuntimeError("experiment cancelled")
+                                    completed += 1
+                                    if self._progress_callback:
+                                        self._progress_callback(completed - 1, total, f"evaluating {completed}/{total}")
+                                    logger.info(
+                                        f"[{completed}/{total}] {model_name} | "
+                                        f"chunk={chunk_size} | topk={top_k} | "
+                                        f"reranker={use_reranker}"
+                                    )
+                                    outcome = run_single_experiment(
+                                        model_name=model_name,
+                                        chunk_size=chunk_size,
+                                        top_k=top_k,
+                                        use_reranker=use_reranker,
+                                        test_questions=config.test_questions,
+                                        documents_dir=self.documents_dir,
+                                        ingestion_cache=self._ingestion_cache,
+                                        compute_ragas=config.compute_ragas,
+                                        fetch_k_multiplier=multiplier,
+                                        reranker_top_n=reranker_top_n,
+                                        reranker_model=reranker_model or "bge-reranker-v2-m3",
+                                        random_seed=config.random_seed,
+                                        cancel_check=self._cancel_check,
+                                    )
+                                    if use_reranker:
+                                        outcome.label += (
+                                            f"/fetch={top_k * multiplier}"
+                                            f"/rerank_top={reranker_top_n}"
+                                        )
+                                    cells.append(self._outcome_to_cell(outcome))
+                                    clear_embedding_cache()
+                                    if self._progress_callback:
+                                        self._progress_callback(completed, total, f"completed {completed}/{total}")
 
         total_time = time.time() - t_start
         logger.info(
@@ -168,9 +211,10 @@ class ComparisonRunner:
 
         optimizer = BayesianOptimizer(
             search_space=space,
-            objective_metric="recall_at_5",
+            objective_metric="f1_score",
             n_initial=5,
-            n_iterations=max(5, config.total_experiments - 5),
+            n_iterations=max(5, min(15, config.total_experiments - 5)),
+            random_state=config.random_seed,
         )
 
         logger.info(
@@ -224,6 +268,8 @@ class ComparisonRunner:
             error=outcome.error,
             answered_questions=outcome.answered_questions,
             total_questions=outcome.total_questions,
+            system_metrics=outcome.report.system_metrics if outcome.report else {},
+            manifest=outcome.manifest,
         )
 
     @staticmethod
@@ -252,16 +298,51 @@ class ComparisonRunner:
             if best_cell:
                 best_by_metric[metric] = best_cell.label
 
-        primary_metric = "recall_at_5" if "recall_at_5" in metric_names else "f1_score"
+        # Normalize resource penalties across successful cells, then score quality,
+        # latency and token cost together instead of selecting on one metric.
+        successful = [cell for cell in cells if not cell.error]
+        max_latency = max((cell.system_metrics.get("latency_p95_s", 0) for cell in successful), default=1) or 1
+        max_tokens = max((cell.system_metrics.get("total_tokens", 0) for cell in successful), default=1) or 1
+        weights = config.objective_weights
+        requested_k = max(config.top_k_values) if config.top_k_values else 5
+        for cell in successful:
+            retrieval = cell.metrics.get(f"ndcg_at_{cell.top_k}", cell.metrics.get(f"recall_at_{cell.top_k}", 0))
+            quality = (cell.metrics.get("f1_score", 0) + cell.metrics.get("exact_match", 0)) / 2
+            faithfulness = cell.metrics.get("faithfulness", quality)
+            latency_penalty = cell.system_metrics.get("latency_p95_s", 0) / max_latency
+            cost_penalty = cell.system_metrics.get("total_tokens", 0) / max_tokens
+            cell.recommendation_score = (
+                weights.get("retrieval", 0.35) * retrieval
+                + weights.get("answer_quality", 0.35) * quality
+                + weights.get("faithfulness", 0.20) * faithfulness
+                - weights.get("latency", 0.05) * latency_penalty
+                - weights.get("cost", 0.05) * cost_penalty
+            )
+            # Penalize unstable small-sample estimates using the F1 confidence width.
+            # CI data is retained in the experiment report and summarized here via
+            # question count when older reports do not expose it on the cell.
+            cell.stability_score = min(1.0, cell.answered_questions / 30.0)
+            cell.recommendation_score *= 0.8 + 0.2 * cell.stability_score
+
         overall_best = ""
         overall_best_val = -float("inf")
-        for cell in cells:
-            if cell.error:
-                continue
-            val = cell.metrics.get(primary_metric, 0)
+        for cell in successful:
+            val = cell.recommendation_score
             if val > overall_best_val:
                 overall_best_val = val
                 overall_best = cell.label
+
+        pareto = []
+        for candidate in successful:
+            dominated = any(
+                other.recommendation_score >= candidate.recommendation_score
+                and other.system_metrics.get("latency_p95_s", float("inf")) <= candidate.system_metrics.get("latency_p95_s", float("inf"))
+                and (other.recommendation_score > candidate.recommendation_score
+                     or other.system_metrics.get("latency_p95_s", 0) < candidate.system_metrics.get("latency_p95_s", 0))
+                for other in successful if other is not candidate
+            )
+            if not dominated:
+                pareto.append(candidate.label)
 
         return ComparisonReport(
             config={
@@ -269,6 +350,9 @@ class ComparisonRunner:
                 "chunk_sizes": config.chunk_sizes,
                 "top_k_values": config.top_k_values,
                 "use_reranker_options": config.use_reranker_options,
+                "fetch_k_multipliers": config.fetch_k_multipliers,
+                "reranker_top_n_values": config.reranker_top_n_values,
+                "reranker_models": config.reranker_models,
             },
             cells=cells,
             best_by_metric=best_by_metric,
@@ -276,6 +360,7 @@ class ComparisonRunner:
             generated_at=time.strftime("%Y-%m-%d %H:%M:%S"),
             total_experiments=len(cells),
             total_time_s=total_time_s,
+            pareto_frontier=pareto,
         )
 
 
@@ -303,6 +388,10 @@ def save_comparison_report(report: ComparisonReport, file_path: str | Path) -> N
                 "error": cell.error,
                 "answered_questions": cell.answered_questions,
                 "total_questions": cell.total_questions,
+                "system_metrics": cell.system_metrics,
+                "recommendation_score": cell.recommendation_score,
+                "manifest": cell.manifest,
+                "stability_score": cell.stability_score,
             }
         )
 
@@ -314,6 +403,7 @@ def save_comparison_report(report: ComparisonReport, file_path: str | Path) -> N
         "generated_at": report.generated_at,
         "total_experiments": report.total_experiments,
         "total_time_s": report.total_time_s,
+        "pareto_frontier": report.pareto_frontier,
         "cells": cells_data,
     }
 

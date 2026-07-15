@@ -26,11 +26,17 @@ class Settings(BaseSettings):
     # --- Runtime ---
     app_env: Literal["development", "test", "production"] = "development"
     log_level: Literal["critical", "error", "warning", "info", "debug", "trace"] = "info"
+    open_browser: bool = True
 
     # --- LLM ---
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-chat"
+    deepseek_judge_model: str = ""
+    llm_max_retries: int = 3
+    llm_input_cost_per_million: float = 0.0
+    llm_output_cost_per_million: float = 0.0
+    llm_max_context_chars: int = 30000
 
     # --- Embedding ---
     default_embedding_model: str = "bge-m3"
@@ -45,6 +51,7 @@ class Settings(BaseSettings):
     # --- Retrieval ---
     default_top_k: int = 5
     max_top_k: int = 20
+    max_fetch_k: int = 100
 
     # --- API ---
     api_host: str = "0.0.0.0"
@@ -113,6 +120,10 @@ def get_llm_config() -> dict:
         "model": settings.deepseek_model,
         "temperature": yaml_cfg.get("temperature", 0.1),
         "max_tokens": yaml_cfg.get("max_tokens", 2048),
+        "max_retries": settings.llm_max_retries,
+        "input_cost_per_million": settings.llm_input_cost_per_million,
+        "output_cost_per_million": settings.llm_output_cost_per_million,
+        "max_context_chars": settings.llm_max_context_chars,
     }
 
 
@@ -149,6 +160,7 @@ def get_retrieval_config() -> dict:
     return {
         "top_k": settings.default_top_k,
         "max_top_k": settings.max_top_k,
+        "max_fetch_k": settings.max_fetch_k,
         "similarity_metric": yaml_cfg.get("similarity_metric", "cosine"),
     }
 

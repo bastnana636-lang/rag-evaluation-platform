@@ -74,6 +74,9 @@
 ./start.sh
 ```
 
+服务就绪后会自动打开 Dashboard。服务器或无桌面环境可在 `.env` 中设置
+`OPEN_BROWSER=false`（或启动前传入同名环境变量）关闭自动打开。
+
 开发时启用热重载：
 
 ```bash
@@ -83,6 +86,8 @@
 生产环境通过 `.env` 设置 `APP_ENV=production`、受信任的
 `CORS_ORIGINS` 和 `FORWARDED_ALLOW_IPS`，再使用同一个入口启动。生产环境通常由
 systemd、Supervisor 或容器编排平台负责进程守护，并在前方配置反向代理。
+当前模型和活动索引保存在单进程内，因此 `API_WORKERS` 必须保持为 `1`；耗时评测由
+持久化后台作业队列串行调度，避免 GPU 显存争用。
 
 ### 4. 访问
 
@@ -152,6 +157,10 @@ systemd、Supervisor 或容器编排平台负责进程守护，并在前方配�
 
 完整文档访问 **http://localhost:8000/docs**（Swagger UI）。
 
+耗时评测接口返回 HTTP 202 和 `job_id`。使用 `GET /api/jobs/{job_id}` 查询结果，
+或使用 `POST /api/jobs/{job_id}/cancel` 请求取消。任务状态保存在
+`data/runtime.sqlite3`，服务意外重启后不会把旧任务误报为仍在运行。
+
 ---
 
 ## 评测指标
@@ -165,6 +174,11 @@ systemd、Supervisor 或容器编排平台负责进程守护，并在前方配�
 | Hit@5 | 是否至少有一个相关 chunk 在 Top-5 中 |
 
 LLM Judge（可选启用）：Faithfulness / Context Precision / Context Recall / Answer Relevancy
+
+检索指标优先使用测试题中标注的 `source_chunk_ids` 和 `evidence_texts`，并按实际
+Top-K 输出 Recall/Hit/NDCG@K。系统同时记录 P95 延迟、吞吐量、token、错误率、
+估算成本和 95% 置信区间。少于 30 道题时采用全量交叉验证标记与不确定性惩罚，
+30～99 道题使用开发/验证划分，100 道题以上才保留独立 holdout。
 
 ---
 
