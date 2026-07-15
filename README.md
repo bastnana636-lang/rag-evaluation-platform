@@ -69,16 +69,20 @@ cp .env.example .env
 
 ### 3. 启动
 
-**Windows**（双击）：
-```
-双击 start.bat
+**macOS / Linux**：
+```bash
+bash start.sh
+# 或
+python3 start.py
+# 或
+python3 run.py serve
 ```
 
-**命令行**：
-```bash
-python start.py
+**Windows**：
+```bat
+double-click start.bat
 # 或
-python run.py serve
+python start.py
 ```
 
 ### 4. 访问

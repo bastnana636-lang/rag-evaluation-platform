@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ═══════════════════════════════════════════════════════════════
 # RAG Evaluation Platform — 一键启动
-#   双击 start.bat 或在终端执行:  bash start.sh [端口号]
+#   在 macOS/Linux 终端执行: bash start.sh [端口号]
 # ═══════════════════════════════════════════════════════════════
 set -eu
 
@@ -21,33 +21,44 @@ echo ""
 
 # ── 1. Python ────────────────────────────────────
 echo -n "[1/5] Python ..."
-command -v python >/dev/null 2>&1 || die "Python not found. Install Python 3.11+"
-PYVER=$(python -c 'import sys;print(sys.version_info.major)')
+PYTHON_BIN=""
+if command -v python3 >/dev/null 2>&1; then
+    PYTHON_BIN="python3"
+elif command -v python >/dev/null 2>&1; then
+    PYTHON_BIN="python"
+else
+    die "Python not found. Install Python 3.11+"
+fi
+if [ ! -x ".venv/bin/python" ] && [ ! -x ".venv/Scripts/python.exe" ]; then
+    echo -n "(create .venv)"
+    $PYTHON_BIN -m venv .venv
+fi
+PYVER=$($PYTHON_BIN -c 'import sys;print(sys.version_info.major)')
 echo -e " ${G}v${PYVER} OK${N}"
 
 # ── 2. Dependencies (pip show = instant, no slow imports) ─
 echo -n "[2/5] Dependencies ..."
 MISSING=""
 for pkg in fastapi uvicorn sentence-transformers langchain httpx PyMuPDF faiss-cpu loguru; do
-    pip show "$pkg" >/dev/null 2>&1 || MISSING="$MISSING $pkg"
+    $PYTHON_BIN -m pip show "$pkg" >/dev/null 2>&1 || MISSING="$MISSING $pkg"
 done
 if [ -n "$MISSING" ]; then
     echo -e " ${Y}installing...${N}"
-    pip install -r requirements.txt -q
-    pip install einops python-multipart -q
+    $PYTHON_BIN -m pip install -r requirements.txt -q
+    $PYTHON_BIN -m pip install einops python-multipart -q
 fi
 echo -e " ${G}OK${N}"
 
 # ── 3. Config ────────────────────────────────────
 echo -n "[3/5] Config ..."
 test -f ".env" || die ".env missing"
-KEY=$(python -c "from src.config import get_settings;print(get_settings().deepseek_api_key or '')")
+KEY=$($PYTHON_BIN -c "from src.config import get_settings;print(get_settings().deepseek_api_key or '')")
 test -n "$KEY" || die "DEEPSEEK_API_KEY not set in .env"
 echo -e " ${G}OK${N}"
 
 # ── 4. Data ──────────────────────────────────────
 echo -n "[4/5] Data ..."
-if python -c "from pathlib import Path;exit(0 if Path('data/vector_store/index.faiss').exists() else 1)"; then
+if $PYTHON_BIN -c "from pathlib import Path;exit(0 if Path('data/vector_store/index.faiss').exists() else 1)"; then
     echo -e " ${G}OK${N}    (index ready)"
 else
     echo -e " ${Y}NEW${N}   (will build on first run)"
@@ -55,10 +66,13 @@ fi
 
 # ── 5. Port ──────────────────────────────────────
 echo -n "[5/5] Port $PORT ..."
-PID=$(netstat -ano 2>/dev/null | grep ":$PORT " | grep LISTENING | awk '{print $NF}' | head -1 || true)
+PID=""
+if command -v lsof >/dev/null 2>&1; then
+    PID=$(lsof -t -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | head -1 || true)
+fi
 if [ -n "${PID:-}" ] && [ "$PID" != "0" ]; then
     echo -e " ${Y}busy (PID=$PID), freeing...${N}"
-    taskkill //PID "$PID" //F >/dev/null 2>&1 || true
+    kill "$PID" >/dev/null 2>&1 || true
     sleep 2
 else
     echo -e " ${G}free${N}"
@@ -80,4 +94,4 @@ echo ""
     python -c "import webbrowser;webbrowser.open('http://localhost:$PORT/dashboard')" 2>/dev/null || true
 ) &
 
-python run.py serve --port "$PORT"
+$PYTHON_BIN run.py serve --port "$PORT"

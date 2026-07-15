@@ -4,8 +4,13 @@ RAG Evaluation Platform — One-click launcher.
 Double-click start.bat, or run:  python start.py [port]
 """
 
-import subprocess, sys, time, os
+import os
+import subprocess
+import sys
+import time
 from pathlib import Path
+
+from src.platform import ensure_virtualenv, free_port, get_python_command, open_browser
 
 ROOT = Path(__file__).resolve().parent
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8000
@@ -27,7 +32,16 @@ print(f"""
 """)
 
 # ── 1. Python ────────────────────────────────────
-print(f"[1/5] Python ...{OK}  {sys.version.split()[0]}")
+PYTHON_BIN = get_python_command()
+venv_path = ROOT / ".venv"
+venv_python = venv_path / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+if venv_python.exists():
+    PYTHON_BIN = str(venv_python)
+else:
+    print("[1/5] Creating local virtual environment ...", end=" ", flush=True)
+    PYTHON_BIN = ensure_virtualenv(ROOT, python_cmd=PYTHON_BIN)
+    print(f"{G}done{N}")
+print(f"[1/5] Python ...{OK}  {sys.version.split()[0]} ({PYTHON_BIN})")
 
 # ── 2. Dependencies ──────────────────────────────
 print("[2/5] Dependencies ...", end=" ", flush=True)
@@ -40,8 +54,8 @@ for p in pkgs:
         missing.append(p)
 if missing:
     print(f"{Y}installing...{N}")
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(ROOT / "requirements.txt")], check=True)
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "einops", "python-multipart"], check=True)
+    subprocess.run([PYTHON_BIN, "-m", "pip", "install", "-q", "-r", str(ROOT / "requirements.txt")], check=True)
+    subprocess.run([PYTHON_BIN, "-m", "pip", "install", "-q", "einops", "python-multipart"], check=True)
 print(OK)
 
 # ── 3. Config ────────────────────────────────────
@@ -64,14 +78,8 @@ else:
 
 # ── 5. Port ──────────────────────────────────────
 print(f"[5/5] Port {PORT} ...", end=" ", flush=True)
-result = subprocess.run(["netstat","-ano"], capture_output=True, text=True, timeout=5)
-for line in result.stdout.splitlines():
-    if f":{PORT} " in line and "LISTENING" in line:
-        pid = line.strip().split()[-1]
-        print(f" {Y}busy (PID={pid}), freeing...{N}")
-        subprocess.run(["taskkill","//PID",pid,"//F"], capture_output=True, timeout=5)
-        time.sleep(2)
-        break
+if free_port(PORT):
+    print(f" {Y}busy, freed for reuse{N}")
 else:
     print(f" {G}free{N}")
 
@@ -87,7 +95,7 @@ print(f"""
 
 # Start server in background
 server = subprocess.Popen(
-    [sys.executable, str(ROOT / "run.py"), "serve", "--port", str(PORT)],
+    [PYTHON_BIN, str(ROOT / "run.py"), "serve", "--port", str(PORT)],
     stdout=sys.stdout, stderr=sys.stderr,
 )
 
@@ -99,14 +107,14 @@ for _ in range(90):  # up to 90 seconds
         import urllib.request
         urllib.request.urlopen(f"http://localhost:{PORT}/api/health", timeout=1)
         print(f"\n  {G}Server ready!{N}  Opening browser...")
-        os.startfile(URL)  # most reliable on Windows
+        open_browser(URL)
         break
     except Exception:
         print(".", end="", flush=True)
 else:
     print(f"\n  {Y}Server taking longer than expected.{N}")
     print(f"  Open manually: {URL}")
-    os.startfile(URL)
+    open_browser(URL)
 
 # Wait for server to exit (or user Ctrl+C)
 server.wait()
